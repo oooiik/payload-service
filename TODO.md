@@ -125,25 +125,62 @@
 
 ## Фаза 4. REST API
 
-- [ ] `internal/httpapi/router.go` — Gin, регистрация middleware в порядке: recovery → request_id → otelgin → logging → metrics → maxbody → ratelimit → cors
-- [ ] `middleware/maxbody.go` — `http.MaxBytesReader` с лимитом `MAX_UPLOAD_BYTES`
-- [ ] `middleware/ratelimit.go` — token bucket per IP, отдельный лимит для `POST /jobs`, заголовки `Retry-After` / `X-RateLimit-*`
-- [ ] `middleware/errors.go` — единый обработчик, формат **RFC 9457 Problem Details**, `trace_id` в теле и в `X-Trace-Id`
-- [ ] `handler/jobs.go: Create` — поддержка **обоих** content-type:
-  - [ ] `application/json` → только текст
-  - [ ] `multipart/form-data` → через `Request.MultipartReader()` (**потоково**, не `c.FormFile`)
-- [ ] Валидация: размер, whitelist MIME, детекция типа по magic bytes (`http.DetectContentType` по первым 512 байтам) со сверкой с заявленным content-type
-- [ ] Обработка `Idempotency-Key`: при конфликте UNIQUE — вернуть существующую задачу с `200` вместо `202`
-- [ ] `internal/service/job_service.go` — оркестрация: validate → upload в S3 → insert в БД → publish в NATS
-- [ ] **Компенсация:** если publish упал после insert — пометить задачу `failed` с понятной ошибкой; если insert упал после upload — удалить объект из S3
-- [ ] `handler/jobs.go`: `GetByID`, `List` (курсорная пагинация по `created_at,id`; фильтры `status`, `type`), `Download` (302 на presigned URL), `Retry`
-- [ ] `handler/health.go` — `/healthz`; `/readyz` с параллельной проверкой PG + MinIO + NATS, таймаут 2s, детализация по зависимостям
-- [ ] `/metrics` — Prometheus handler
-- [ ] Graceful shutdown: SIGTERM → readyz=503 → пауза `SHUTDOWN_DELAY` → `Server.Shutdown`
-- [ ] `cmd/api/main.go` — сборка зависимостей, старт, обработка сигналов
-- [ ] Unit-тесты хендлеров (`httptest`) на все коды ответов: 202, 200, 400, 404, 413, 415, 422, 429
+- [x] `internal/httpapi/router.go` — Gin, регистрация middleware в порядке: recovery → request_id → otelgin → logging → metrics → maxbody → ratelimit → cors
+      (`errors` вставлен между metrics и cors: logging и metrics должны видеть
+      итоговый статус, а maxbody и ratelimit висят на группе `/api/v1`, чтобы
+      probes и `/metrics` не троттлились клиентским трафиком; сразу после
+      otelgin добавлен `CaptureTrace` — otelgin откатывает контекст запроса
+      при раскрутке паники, и ответ 500 уходил бы без `trace_id`)
+- [x] `middleware/maxbody.go` — `http.MaxBytesReader` с лимитом `MAX_UPLOAD_BYTES`
+      (плюс ранний отказ по `Content-Length` и `TranslateBodyError` — без неё
+      обрыв по лимиту внутри аплоада приходил бы клиенту как 500)
+- [x] `middleware/ratelimit.go` — token bucket per IP, отдельный лимит для `POST /jobs`, заголовки `Retry-After` / `X-RateLimit-*`
+      (+ вытеснение простаивающих бакетов по `RATE_LIMIT_IDLE_TTL`)
+- [x] `middleware/errors.go` — единый обработчик, формат **RFC 9457 Problem Details**, `trace_id` в теле и в `X-Trace-Id`
+- [x] `handler/jobs.go: Create` — поддержка **обоих** content-type:
+  - [x] `application/json` → только текст
+  - [x] `multipart/form-data` → через `Request.MultipartReader()` (**потоково**, не `c.FormFile`)
+- [x] Валидация: размер, whitelist MIME, детекция типа по magic bytes (`http.DetectContentType` по первым 512 байтам) со сверкой с заявленным content-type
+      (правило сверки — по группе whitelist, таблица в `docs/adr/0012-*`)
+- [x] Обработка `Idempotency-Key`: при конфликте UNIQUE — вернуть существующую задачу с `200` вместо `202`
+- [x] `internal/service/job_service.go` — оркестрация: validate → upload в S3 → insert в БД → publish в NATS
+- [x] **Компенсация:** если publish упал после insert — пометить задачу `failed` с понятной ошибкой; если insert упал после upload — удалить объект из S3
+      (переход `queued → failed` добавлен в машину состояний — `docs/adr/0013-*`)
+- [x] `handler/jobs.go`: `GetByID`, `List` (курсорная пагинация по `created_at,id`; фильтры `status`, `type`), `Download` (302 на presigned URL), `Retry`
+- [x] `handler/health.go` — `/healthz`; `/readyz` с параллельной проверкой PG + MinIO + NATS, таймаут 2s, детализация по зависимостям
+- [x] `/metrics` — Prometheus handler
+- [x] Graceful shutdown: SIGTERM → readyz=503 → пауза `SHUTDOWN_DELAY` → `Server.Shutdown`
+- [x] `cmd/api/main.go` — сборка зависимостей, старт, обработка сигналов
+- [x] Unit-тесты хендлеров (`httptest`) на все коды ответов: 202, 200, 400, 404, 413, 415, 422, 429
+- [x] `docker-compose.yml` — postgres, minio + createbuckets, nats и прогон миграций
+      (перенесено из фазы 8: без них критерий фазы нечем проверить)
 
 **Готово когда:** `curl` создаёт задачу и получает её по ID; все коды ошибок покрыты тестами.
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (13.08.2026). `make lint` → 0 issues, `make test -race`
+> и `make test-integration` зелёные. `make up` поднимает postgres, minio, nats,
+> прогоняет миграции и стартует api; на живом стенде проверено:
+> `POST /api/v1/jobs` (JSON → 202, повтор с тем же `Idempotency-Key` → 200 и
+> тот же `job_id`), multipart с текстом **после** файла, `GET /jobs/{id}`
+> (+`Retry-After: 2` для незавершённой), `GET /jobs` с курсором и фильтрами,
+> `GET /jobs/{id}/download` → 302 на presigned URL, по которому файл
+> скачивается с хоста побайтово идентичным, `POST /jobs/{id}/retry` → 409 для
+> задачи в `queued`. Коды ошибок вживую: 400, 409, 413, 415, 422, 429 — все
+> в формате Problem Details с `trace_id` в теле и в `X-Trace-Id`.
+> Graceful shutdown проверен на бинаре: SIGTERM → `/readyz` 503 при живом
+> `/healthz` → пауза → `Server.Shutdown`.
+>
+> Телеметрия подключена частично и осознанно: `otelgin` + HTTP RED-метрики +
+> `TracerProvider` **без экспортёра**. Без установленного провайдера `trace_id`
+> в ответах был бы пустым, то есть инвариант №5 нарушен уже сейчас; OTLP,
+> бизнес-метрики и инструментация GORM/`otelhttp` остаются фазе 7.
+>
+> Тринадцать новых переменных окружения сверх раздела 13 (`SHUTDOWN_DELAY`,
+> `READYZ_TIMEOUT`, `POLL_RETRY_AFTER`, `PROBLEM_BASE_URL`, `CORS_*`,
+> `RATE_LIMIT_CREATE_*`, `RATE_LIMIT_IDLE_TTL`, `LIST_*_LIMIT`) и правило
+> детекции MIME обоснованы в
+> `docs/adr/0012-http-layer-configuration-and-mime-detection.md`;
+> переход `queued → failed` — в `docs/adr/0013-queued-to-failed-transition.md`.
 
 ---
 
@@ -212,8 +249,12 @@
 - [ ] `deploy/docker/Dockerfile.api` и `Dockerfile.worker` — multi-stage, `CGO_ENABLED=0`, distroless nonroot, версия через `-ldflags -X`
 - [ ] `.dockerignore`
 - [ ] `deploy/compose/docker-compose.yml` — весь стек: api (2 реплики + nginx), worker (2 реплики), postgres, minio + createbuckets, nats (JetStream), wiremock, otel-collector, jaeger, prometheus, loki, promtail, grafana
-- [ ] `healthcheck` для всех зависимостей + `depends_on: condition: service_healthy`
-- [ ] Отдельный сервис `migrate` — прогон миграций до старта api/worker
+      (postgres, minio + createbuckets и nats уже добавлены в фазе 4 — остаются
+      реплики за nginx, wiremock и стек наблюдаемости)
+- [x] `healthcheck` для всех зависимостей + `depends_on: condition: service_healthy`
+      (для postgres / minio / nats — сделано в фазе 4)
+- [x] Отдельный сервис `migrate` — прогон миграций до старта api/worker
+      (`migrate-up`, сделано в фазе 4)
 - [ ] `make up` / `make down` / `make logs`
 - [ ] `make smoke` — скрипт: загрузить sample-файл, дождаться `succeeded`, проверить `/metrics`
 

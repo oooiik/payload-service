@@ -33,6 +33,7 @@ var (
 type Config struct {
 	App       AppConfig
 	HTTP      HTTPConfig
+	CORS      CORSConfig
 	Limits    LimitsConfig
 	RateLimit RateLimitConfig
 	Postgres  PostgresConfig
@@ -57,24 +58,72 @@ type HTTPConfig struct {
 	WriteTimeout    time.Duration `env:"HTTP_WRITE_TIMEOUT" envDefault:"30s"`
 	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" envDefault:"30s"`
 	TrustedProxies  []string      `env:"TRUSTED_PROXIES" envSeparator:"," envDefault:"10.0.0.0/8"`
+
+	// ShutdownDelay is how long the server keeps serving after /readyz starts
+	// answering 503 (SYSTEM_DESIGN.md 10.5). It has to outlast the interval a
+	// load balancer needs to notice the failing probe, or a rolling update
+	// drops the requests still being routed to the terminating pod.
+	ShutdownDelay time.Duration `env:"SHUTDOWN_DELAY" envDefault:"5s"`
+
+	// ReadyzTimeout bounds the whole readiness check, whose dependency probes
+	// run in parallel (SYSTEM_DESIGN.md 9.6).
+	ReadyzTimeout time.Duration `env:"READYZ_TIMEOUT" envDefault:"2s"`
+
+	// PollRetryAfter is the Retry-After hint sent with an unfinished job
+	// (SYSTEM_DESIGN.md 6.3), telling a polling client how long to wait.
+	PollRetryAfter time.Duration `env:"POLL_RETRY_AFTER" envDefault:"2s"`
+
+	// ProblemBaseURL roots the "type" URI of every error response
+	// (SYSTEM_DESIGN.md 6.4). RFC 9457 wants a URI that documents the error
+	// kind, and where those documents live depends on the deployment.
+	ProblemBaseURL string `env:"PROBLEM_BASE_URL" envDefault:"https://docs.example.com/errors"`
 }
 
 // Addr returns the listen address of the API server.
 func (c HTTPConfig) Addr() string { return fmt.Sprintf(":%d", c.Port) }
 
-// LimitsConfig holds payload size limits and the MIME whitelists.
+// CORSConfig holds the browser access policy. The default is deny: no origin
+// is allowed until one is configured (SYSTEM_DESIGN.md section 11).
+type CORSConfig struct {
+	AllowedOrigins []string      `env:"CORS_ALLOWED_ORIGINS" envSeparator:","`
+	AllowedMethods []string      `env:"CORS_ALLOWED_METHODS" envSeparator:"," envDefault:"GET,POST,OPTIONS"`
+	AllowedHeaders []string      `env:"CORS_ALLOWED_HEADERS" envSeparator:"," envDefault:"Content-Type,Idempotency-Key,X-Request-Id"`
+	MaxAge         time.Duration `env:"CORS_MAX_AGE" envDefault:"10m"`
+}
+
+// Enabled reports whether any origin may talk to the API from a browser.
+func (c CORSConfig) Enabled() bool { return len(c.AllowedOrigins) > 0 }
+
+// LimitsConfig holds payload size limits, the MIME whitelists and the bounds
+// of a job listing page.
 type LimitsConfig struct {
 	MaxUploadBytes      int64    `env:"MAX_UPLOAD_BYTES" envDefault:"536870912"`
 	MaxTextBytes        int64    `env:"MAX_TEXT_BYTES" envDefault:"1048576"`
 	AllowedMIMEDocument []string `env:"ALLOWED_MIME_DOCUMENT" envSeparator:"," envDefault:"application/pdf,application/msword,text/plain"`
 	AllowedMIMEImage    []string `env:"ALLOWED_MIME_IMAGE" envSeparator:"," envDefault:"image/jpeg,image/png,image/webp,image/gif"`
 	AllowedMIMEVideo    []string `env:"ALLOWED_MIME_VIDEO" envSeparator:"," envDefault:"video/mp4,video/quicktime,video/webm"`
+
+	// ListDefaultLimit is the page size of GET /api/v1/jobs when the client
+	// asks for none; ListMaxLimit caps what it may ask for, so a single query
+	// cannot walk the whole table.
+	ListDefaultLimit int `env:"LIST_DEFAULT_LIMIT" envDefault:"20"`
+	ListMaxLimit     int `env:"LIST_MAX_LIMIT" envDefault:"100"`
 }
 
 // RateLimitConfig holds the per-IP token bucket parameters.
+//
+// Creating a job costs an upload, a database write and a publish, so it gets
+// a tighter bucket of its own than the read endpoints (SYSTEM_DESIGN.md 6.6).
 type RateLimitConfig struct {
 	RPS   int `env:"RATE_LIMIT_RPS" envDefault:"10"`
 	Burst int `env:"RATE_LIMIT_BURST" envDefault:"20"`
+
+	CreateRPS   int `env:"RATE_LIMIT_CREATE_RPS" envDefault:"2"`
+	CreateBurst int `env:"RATE_LIMIT_CREATE_BURST" envDefault:"5"`
+
+	// IdleTTL is how long an inactive client's bucket is kept. Without it the
+	// per-IP map is an unbounded allocation driven by request traffic.
+	IdleTTL time.Duration `env:"RATE_LIMIT_IDLE_TTL" envDefault:"10m"`
 }
 
 // PostgresConfig holds the DSN and connection pool settings.
@@ -262,15 +311,27 @@ func (c Config) Validate() error {
 		validatePositiveDuration("HTTP_READ_TIMEOUT", c.HTTP.ReadTimeout),
 		validatePositiveDuration("HTTP_WRITE_TIMEOUT", c.HTTP.WriteTimeout),
 		validatePositiveDuration("SHUTDOWN_TIMEOUT", c.HTTP.ShutdownTimeout),
+		validatePositiveDuration("SHUTDOWN_DELAY", c.HTTP.ShutdownDelay),
+		validatePositiveDuration("READYZ_TIMEOUT", c.HTTP.ReadyzTimeout),
+		validatePositiveDuration("POLL_RETRY_AFTER", c.HTTP.PollRetryAfter),
+		validateURL("PROBLEM_BASE_URL", c.HTTP.ProblemBaseURL),
 
 		validatePositive("MAX_UPLOAD_BYTES", c.Limits.MaxUploadBytes),
 		validatePositive("MAX_TEXT_BYTES", c.Limits.MaxTextBytes),
 		validateNonEmptyList("ALLOWED_MIME_DOCUMENT", c.Limits.AllowedMIMEDocument),
 		validateNonEmptyList("ALLOWED_MIME_IMAGE", c.Limits.AllowedMIMEImage),
 		validateNonEmptyList("ALLOWED_MIME_VIDEO", c.Limits.AllowedMIMEVideo),
+		validatePositive("LIST_DEFAULT_LIMIT", c.Limits.ListDefaultLimit),
+		validatePositive("LIST_MAX_LIMIT", c.Limits.ListMaxLimit),
 
 		validatePositive("RATE_LIMIT_RPS", c.RateLimit.RPS),
 		validatePositive("RATE_LIMIT_BURST", c.RateLimit.Burst),
+		validatePositive("RATE_LIMIT_CREATE_RPS", c.RateLimit.CreateRPS),
+		validatePositive("RATE_LIMIT_CREATE_BURST", c.RateLimit.CreateBurst),
+		validatePositiveDuration("RATE_LIMIT_IDLE_TTL", c.RateLimit.IdleTTL),
+
+		validateNonEmptyList("CORS_ALLOWED_METHODS", c.CORS.AllowedMethods),
+		validatePositiveDuration("CORS_MAX_AGE", c.CORS.MaxAge),
 
 		validatePositive("DB_MAX_OPEN_CONNS", c.Postgres.MaxOpenConns),
 		validatePositiveDuration("DB_CONN_MAX_LIFETIME", c.Postgres.ConnMaxLifetime),
@@ -321,9 +382,32 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("config: RATE_LIMIT_BURST %d must not be lower than RATE_LIMIT_RPS %d",
 			c.RateLimit.Burst, c.RateLimit.RPS))
 	}
+	if c.RateLimit.CreateBurst < c.RateLimit.CreateRPS {
+		errs = append(errs, fmt.Errorf("config: RATE_LIMIT_CREATE_BURST %d must not be lower than RATE_LIMIT_CREATE_RPS %d",
+			c.RateLimit.CreateBurst, c.RateLimit.CreateRPS))
+	}
+	// The create bucket is meant to be the stricter of the two; a wider one
+	// would never be reached, since the global limiter runs first.
+	if c.RateLimit.CreateRPS > c.RateLimit.RPS {
+		errs = append(errs, fmt.Errorf("config: RATE_LIMIT_CREATE_RPS %d must not exceed RATE_LIMIT_RPS %d",
+			c.RateLimit.CreateRPS, c.RateLimit.RPS))
+	}
 	if c.Limits.MaxTextBytes > c.Limits.MaxUploadBytes {
 		errs = append(errs, fmt.Errorf("config: MAX_TEXT_BYTES %d must not exceed MAX_UPLOAD_BYTES %d",
 			c.Limits.MaxTextBytes, c.Limits.MaxUploadBytes))
+	}
+	if c.Limits.ListDefaultLimit > c.Limits.ListMaxLimit {
+		errs = append(errs, fmt.Errorf("config: LIST_DEFAULT_LIMIT %d must not exceed LIST_MAX_LIMIT %d",
+			c.Limits.ListDefaultLimit, c.Limits.ListMaxLimit))
+	}
+	// A readiness check outliving the probe's own timeout reports nothing in
+	// time to be useful, so it must stay inside the shutdown grace period.
+	if c.HTTP.ReadyzTimeout >= c.HTTP.ShutdownTimeout {
+		errs = append(errs, fmt.Errorf("config: READYZ_TIMEOUT %s must be shorter than SHUTDOWN_TIMEOUT %s",
+			c.HTTP.ReadyzTimeout, c.HTTP.ShutdownTimeout))
+	}
+	for _, origin := range c.CORS.AllowedOrigins {
+		errs = append(errs, validateCORSOrigin(origin))
 	}
 
 	errs = append(errs,
@@ -467,6 +551,30 @@ func validateBackoff(name string, table []time.Duration, maxDeliver int) error {
 	if len(table) >= maxDeliver {
 		return fmt.Errorf("config: %s has %d entries, which must stay below NATS_MAX_DELIVER %d",
 			name, len(table), maxDeliver)
+	}
+	return nil
+}
+
+// validateCORSOrigin accepts the two forms a browser can ever match against:
+// the wildcard, and a scheme://host[:port] origin without a path. A trailing
+// slash is the classic misconfiguration — the browser never sends one, so the
+// origin would silently never match.
+func validateCORSOrigin(origin string) error {
+	if origin == "*" {
+		return nil
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return fmt.Errorf("config: CORS_ALLOWED_ORIGINS %q is not a valid origin: %w", origin, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("config: CORS_ALLOWED_ORIGINS %q must use the http or https scheme", origin)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("config: CORS_ALLOWED_ORIGINS %q must contain a host", origin)
+	}
+	if u.Path != "" || u.RawQuery != "" {
+		return fmt.Errorf("config: CORS_ALLOWED_ORIGINS %q must be scheme://host[:port] without a path", origin)
 	}
 	return nil
 }

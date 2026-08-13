@@ -97,6 +97,21 @@ func TestLoadAppliesDocumentedDefaults(t *testing.T) {
 
 	assert.Equal(t, "parentbased_traceidratio", cfg.OTel.TracesSampler)
 	assert.InDelta(t, 1.0, cfg.OTel.TracesSamplerArg, 1e-9)
+
+	// Phase 4 additions (docs/adr/0012).
+	assert.Equal(t, 5*time.Second, cfg.HTTP.ShutdownDelay)
+	assert.Equal(t, 2*time.Second, cfg.HTTP.ReadyzTimeout)
+	assert.Equal(t, 2*time.Second, cfg.HTTP.PollRetryAfter)
+	assert.Equal(t, "https://docs.example.com/errors", cfg.HTTP.ProblemBaseURL)
+	assert.Equal(t, 2, cfg.RateLimit.CreateRPS)
+	assert.Equal(t, 5, cfg.RateLimit.CreateBurst)
+	assert.Equal(t, 10*time.Minute, cfg.RateLimit.IdleTTL)
+	assert.Equal(t, 20, cfg.Limits.ListDefaultLimit)
+	assert.Equal(t, 100, cfg.Limits.ListMaxLimit)
+
+	// No origin configured means no browser may read a response.
+	assert.False(t, cfg.CORS.Enabled())
+	assert.Equal(t, []string{"GET", "POST", "OPTIONS"}, cfg.CORS.AllowedMethods)
 }
 
 func TestLoadReadsOverrides(t *testing.T) {
@@ -210,6 +225,34 @@ func TestValidateRejectsSemanticErrors(t *testing.T) {
 		"idle conns above open conns": {
 			overrides: map[string]string{"DB_MAX_IDLE_CONNS": "100"},
 			wantMsg:   "DB_MAX_IDLE_CONNS",
+		},
+		"create burst below create rps": {
+			overrides: map[string]string{"RATE_LIMIT_CREATE_RPS": "4", "RATE_LIMIT_CREATE_BURST": "2"},
+			wantMsg:   "RATE_LIMIT_CREATE_BURST",
+		},
+		"create limit wider than the global one": {
+			overrides: map[string]string{"RATE_LIMIT_CREATE_RPS": "50", "RATE_LIMIT_CREATE_BURST": "50"},
+			wantMsg:   "RATE_LIMIT_CREATE_RPS",
+		},
+		"default page above the maximum": {
+			overrides: map[string]string{"LIST_DEFAULT_LIMIT": "500"},
+			wantMsg:   "LIST_DEFAULT_LIMIT",
+		},
+		"readiness timeout beyond the shutdown timeout": {
+			overrides: map[string]string{"READYZ_TIMEOUT": "45s"},
+			wantMsg:   "READYZ_TIMEOUT",
+		},
+		"cors origin with a trailing path": {
+			overrides: map[string]string{"CORS_ALLOWED_ORIGINS": "https://app.example.com/"},
+			wantMsg:   "CORS_ALLOWED_ORIGINS",
+		},
+		"cors origin without a scheme": {
+			overrides: map[string]string{"CORS_ALLOWED_ORIGINS": "app.example.com"},
+			wantMsg:   "CORS_ALLOWED_ORIGINS",
+		},
+		"problem base url without a scheme": {
+			overrides: map[string]string{"PROBLEM_BASE_URL": "docs.example.com/errors"},
+			wantMsg:   "PROBLEM_BASE_URL",
 		},
 		"rate above one": {
 			overrides: map[string]string{"MOCK_SLOW_RATE": "1.5"},

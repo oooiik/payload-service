@@ -2,12 +2,16 @@ package domain
 
 // allowedTransitions is the job state machine of SYSTEM_DESIGN.md section 5.3.
 //
-// The two moves back to queued from the terminal failure states are not drawn
-// in that diagram but are required by POST /api/v1/jobs/{id}/retry (section
-// 6.1), which restarts a failed or dead-lettered job by hand. Succeeded is
-// final: an at-least-once redelivery must never reprocess a finished job.
+// Three moves are not drawn in that diagram. The two back to queued from the
+// terminal failure states are required by POST /api/v1/jobs/{id}/retry
+// (section 6.1), which restarts a failed or dead-lettered job by hand. The
+// move from queued straight to failed is the compensation for a job that was
+// persisted but never made it into the queue — see docs/adr/0013.
+//
+// Succeeded is final: an at-least-once redelivery must never reprocess a
+// finished job.
 var allowedTransitions = map[JobStatus][]JobStatus{
-	StatusQueued:     {StatusProcessing},
+	StatusQueued:     {StatusProcessing, StatusFailed},
 	StatusProcessing: {StatusSucceeded, StatusQueued, StatusFailed, StatusDeadLetter},
 	StatusSucceeded:  {},
 	StatusFailed:     {StatusQueued},

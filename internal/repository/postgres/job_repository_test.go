@@ -314,6 +314,53 @@ func TestMarkFailedIsTerminalWithoutRetry(t *testing.T) {
 	require.NotNil(t, failed.FinishedAt)
 }
 
+// A job whose message never reached the broker is closed straight from
+// queued, so it cannot sit there forever waiting for work that was never
+// enqueued (docs/adr/0013).
+func TestMarkNotEnqueuedClosesAQueuedJob(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepo(t)
+	job := createQueued(t, repo, textJob())
+
+	require.NoError(t, repo.MarkNotEnqueued(ctx, job.ID, "could not enqueue job: broker unreachable"))
+
+	failed, err := repo.GetByID(ctx, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.StatusFailed, failed.Status)
+	assert.Contains(t, *failed.LastError, "broker unreachable")
+	require.NotNil(t, failed.FinishedAt)
+	// The compensation is not an attempt at processing.
+	assert.Equal(t, 0, failed.Attempts)
+
+	// The move is auditable like every other one.
+	events, err := repo.ListEvents(ctx, job.ID)
+	require.NoError(t, err)
+	last := events[len(events)-1]
+	assert.Equal(t, domain.StatusFailed, last.ToStatus)
+	require.NotNil(t, last.FromStatus)
+	assert.Equal(t, domain.StatusQueued, *last.FromStatus)
+
+	// And it is terminal in the same way: only an explicit retry revives it.
+	require.NoError(t, repo.MarkQueuedForRetry(ctx, job.ID))
+	revived, err := repo.GetByID(ctx, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.StatusQueued, revived.Status)
+}
+
+// A job the worker already claimed is not the compensation's business: it is
+// being processed, and its outcome belongs to the worker.
+func TestMarkNotEnqueuedRefusesAClaimedJob(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepo(t)
+	job := createQueued(t, repo, textJob())
+
+	require.NoError(t, repo.MarkProcessing(ctx, job.ID))
+
+	err := repo.MarkNotEnqueued(ctx, job.ID, "could not enqueue job")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, domain.ErrInvalidTransition)
+}
+
 // Two workers receiving the same message must not both process it: exactly
 // one claim wins, the rest learn the job moved on.
 func TestConcurrentMarkProcessingHasOneWinner(t *testing.T) {

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -36,22 +35,14 @@ func NewJobRepository(db *gorm.DB) *JobRepository {
 	return &JobRepository{db: db}
 }
 
-// Cursor points at the last job of a page. Ordering is by (created_at, id)
-// descending, the id breaking ties between jobs created in the same instant.
-// Encoding it for the wire is the HTTP layer's business.
-type Cursor struct {
-	CreatedAt time.Time
-	ID        uuid.UUID
-}
+// Cursor is the paging position of a listing. It lives in domain, so the
+// service layer can build one without importing the persistence package; the
+// alias keeps the repository's own vocabulary readable.
+type Cursor = domain.Cursor
 
-// ListFilter narrows and paginates a job listing. A nil filter field means
-// "any"; After is the cursor of the previous page.
-type ListFilter struct {
-	Status *domain.JobStatus
-	Type   *domain.PayloadType
-	After  *Cursor
-	Limit  int
-}
+// ListFilter narrows and paginates a job listing. Like Cursor, it is owned by
+// the domain package.
+type ListFilter = domain.ListFilter
 
 // Create inserts a new job and fills the server-generated columns back into
 // the passed job. A clash on the idempotency key is reported as
@@ -220,6 +211,23 @@ func (r *JobRepository) MarkQueued(ctx context.Context, id uuid.UUID, reason str
 func (r *JobRepository) MarkFailed(ctx context.Context, id uuid.UUID, reason string) error {
 	return r.transition(ctx, id, transitionSpec{
 		allowedFrom: []domain.JobStatus{domain.StatusProcessing},
+		to:          domain.StatusFailed,
+		updates: map[string]any{
+			"last_error":  reason,
+			"finished_at": gorm.Expr("now()"),
+		},
+		message: &reason,
+	})
+}
+
+// MarkNotEnqueued closes a job that was stored but never reached the queue,
+// because publishing failed after the insert had already committed. Without
+// it the job would sit in queued forever with no message to drive it; the
+// client sees an explicit failure instead, and POST /jobs/{id}/retry can
+// publish it again once the broker is back. See docs/adr/0013.
+func (r *JobRepository) MarkNotEnqueued(ctx context.Context, id uuid.UUID, reason string) error {
+	return r.transition(ctx, id, transitionSpec{
+		allowedFrom: []domain.JobStatus{domain.StatusQueued},
 		to:          domain.StatusFailed,
 		updates: map[string]any{
 			"last_error":  reason,

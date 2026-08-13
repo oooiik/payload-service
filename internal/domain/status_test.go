@@ -25,6 +25,9 @@ func TestCanTransitionCoversEveryPair(t *testing.T) {
 	allowed := map[domain.JobStatus]map[domain.JobStatus]bool{
 		domain.StatusQueued: {
 			domain.StatusProcessing: true,
+			// The compensation for a job that was stored but could not be
+			// enqueued (docs/adr/0013).
+			domain.StatusFailed: true,
 		},
 		domain.StatusProcessing: {
 			domain.StatusSucceeded:  true,

@@ -1,6 +1,9 @@
 package domain
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Domain error kinds. Every layer wraps its own failures around one of these
 // with %w and compares with errors.Is: the HTTP layer maps them onto status
@@ -22,6 +25,13 @@ var (
 	// whitelist, or one contradicting the file's magic bytes. Maps to 415
 	// and 422 respectively.
 	ErrUnsupportedMedia = errors.New("unsupported media type")
+
+	// ErrMediaTypeMismatch is the 422 half of ErrUnsupportedMedia: the
+	// content type the client declared contradicts what the payload's magic
+	// bytes say it is. The type itself is supported — the claim about it is
+	// not — so it wraps ErrUnsupportedMedia and stays distinguishable from
+	// the plain 415 case.
+	ErrMediaTypeMismatch = fmt.Errorf("declared media type contradicts payload: %w", ErrUnsupportedMedia)
 
 	// ErrDuplicateIdempotencyKey means a job with the same Idempotency-Key
 	// already exists; the API answers with that job and 200 instead of 202.

@@ -1,7 +1,6 @@
 // Command api is the HTTP entrypoint of the payload processing service: it
-// accepts payloads, stores them and enqueues the processing job. At this
-// stage it only wires configuration, logging and a liveness probe — routing
-// moves to Gin in phase 4.
+// accepts payloads, streams them into object storage, records the job and
+// enqueues it for the worker.
 package main
 
 import (
@@ -13,9 +12,16 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/oooiik/payload-service/internal/config"
+	"github.com/oooiik/payload-service/internal/httpapi"
+	"github.com/oooiik/payload-service/internal/httpapi/handler"
+	"github.com/oooiik/payload-service/internal/objectstore"
 	"github.com/oooiik/payload-service/internal/observability"
+	natsqueue "github.com/oooiik/payload-service/internal/queue/nats"
+	"github.com/oooiik/payload-service/internal/repository/postgres"
+	"github.com/oooiik/payload-service/internal/service"
 )
 
 func main() {
@@ -36,22 +42,86 @@ func run() error {
 	logger := observability.NewLogger(cfg.App)
 	slog.SetDefault(logger)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", handleHealthz)
+	// The signal context guards startup too: a pod killed while waiting for a
+	// dependency must exit instead of hanging on a dial.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTracing, err := observability.InitTracing(ctx, cfg.App, cfg.OTel)
+	if err != nil {
+		return err
+	}
+	defer shutdownProvider(logger, shutdownTracing, cfg.HTTP.ShutdownTimeout)
+
+	db, err := postgres.Open(ctx, cfg.Postgres)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := postgres.Close(db); closeErr != nil {
+			logger.Error("failed to close the database", slog.Any("error", closeErr))
+		}
+	}()
+
+	store, err := objectstore.New(ctx, cfg.S3)
+	if err != nil {
+		return err
+	}
+	// Idempotent, and every replica does it: an installation must come up in
+	// any order.
+	if bucketErr := store.EnsureBucket(ctx); bucketErr != nil {
+		return bucketErr
+	}
+
+	conn, err := natsqueue.Connect(ctx, cfg.NATS, cfg.App.ServiceName, logger)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if streamErr := conn.EnsureStreams(ctx); streamErr != nil {
+		return streamErr
+	}
+
+	jobService := service.New(
+		postgres.NewJobRepository(db),
+		store,
+		natsqueue.NewPublisher(conn),
+		cfg.Limits,
+		cfg.NATS.MaxDeliver,
+		logger,
+	)
+
+	health := handler.NewHealth(cfg.HTTP.ReadyzTimeout,
+		handler.Probe{Name: "postgres", Check: func(ctx context.Context) error { return postgres.Ping(ctx, db) }},
+		handler.Probe{Name: "objectstore", Check: store.Ping},
+		handler.Probe{Name: "nats", Check: conn.Ping},
+	)
+
+	router, err := httpapi.NewRouter(httpapi.Deps{
+		Config:  cfg,
+		Logger:  logger,
+		Metrics: observability.NewMetrics(),
+		Jobs:    handler.NewJobs(jobService, httpapi.BasePath, cfg.HTTP, cfg.Limits, logger),
+		Health:  health,
+	})
+	if err != nil {
+		return err
+	}
 
 	srv := &http.Server{
 		Addr:         cfg.HTTP.Addr(),
-		Handler:      mux,
+		Handler:      router,
 		ReadTimeout:  cfg.HTTP.ReadTimeout,
 		WriteTimeout: cfg.HTTP.WriteTimeout,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	serveErr := make(chan error, 1)
 	go func() {
-		logger.InfoContext(ctx, "api listening", slog.String("addr", srv.Addr), slog.String("env", cfg.App.Env))
+		logger.InfoContext(ctx, "api listening",
+			slog.String("addr", srv.Addr),
+			slog.String("env", cfg.App.Env),
+			slog.String("version", observability.Version))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- fmt.Errorf("api: serve: %w", err)
 			return
@@ -64,8 +134,17 @@ func run() error {
 		return err
 	case <-ctx.Done():
 		stop() // restore default signal handling: a second SIGTERM kills us
-		logger.Info("shutdown signal received", slog.Duration("timeout", cfg.HTTP.ShutdownTimeout))
 	}
+
+	// Readiness fails first and the server keeps answering for a moment, so
+	// the load balancer stops routing here before the listener closes
+	// (SYSTEM_DESIGN.md 10.5). Without the pause a rolling update drops the
+	// requests already on their way.
+	health.StartDraining()
+	logger.Info("shutdown signal received, draining",
+		slog.Duration("delay", cfg.HTTP.ShutdownDelay),
+		slog.Duration("timeout", cfg.HTTP.ShutdownTimeout))
+	time.Sleep(cfg.HTTP.ShutdownDelay)
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
 	defer cancel()
@@ -78,8 +157,14 @@ func run() error {
 	return nil
 }
 
-func handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"ok"}`))
+// shutdownProvider flushes a telemetry provider on the way out, on a deadline
+// of its own: the process is already leaving, and a stuck exporter must not
+// keep it from doing so.
+func shutdownProvider(logger *slog.Logger, shutdown func(context.Context) error, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if err := shutdown(ctx); err != nil {
+		logger.Error("failed to shut down telemetry", slog.Any("error", err))
+	}
 }
