@@ -21,7 +21,7 @@ var allStatuses = []domain.JobStatus{
 
 func TestCanTransitionCoversEveryPair(t *testing.T) {
 	// The only moves the state machine permits. Everything else, including
-	// every self-transition, must be rejected.
+	// every self-transition but the one below, must be rejected.
 	allowed := map[domain.JobStatus]map[domain.JobStatus]bool{
 		domain.StatusQueued: {
 			domain.StatusProcessing: true,
@@ -30,6 +30,9 @@ func TestCanTransitionCoversEveryPair(t *testing.T) {
 			domain.StatusFailed: true,
 		},
 		domain.StatusProcessing: {
+			// A redelivery reclaiming a job whose worker died mid-flight
+			// (docs/adr/0015).
+			domain.StatusProcessing: true,
 			domain.StatusSucceeded:  true,
 			domain.StatusQueued:     true,
 			domain.StatusFailed:     true,

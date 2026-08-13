@@ -78,6 +78,11 @@ services:
       OTEL_SERVICE_NAME: payload-worker
     command: ["air", "-c", ".air.worker.toml"]
     depends_on: *worker-depends
+    # SHUTDOWN_DELAY + WORKER_DRAIN_TIMEOUT + SHUTDOWN_TIMEOUT must fit inside
+    # this window, or Docker kills the worker mid-job and the compose stack
+    # stops behaving like the k8s deployment it stands in for
+    # (terminationGracePeriodSeconds: 60, раздел 10.3).
+    stop_grace_period: 60s
     ports:
       - "${HOST_WORKER_PORT:-8081}:${WORKER_HTTP_PORT:-8081}"
     volumes:

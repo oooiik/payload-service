@@ -167,12 +167,15 @@ func (r *JobRepository) AppendEvent(ctx context.Context, event *domain.JobEvent)
 	return nil
 }
 
-// MarkProcessing claims a queued job for a worker, counting the attempt.
-// Exactly one of two workers racing for the same message wins; the loser gets
-// domain.ErrInvalidTransition and acknowledges without reprocessing.
+// MarkProcessing claims a job for a worker, counting the attempt. A job in
+// processing may be claimed again: that is a redelivery of work whose worker
+// died before it could acknowledge anything, and refusing it would leave the
+// row in processing forever (docs/adr/0015). A job that has already reached a
+// terminal status is refused with domain.ErrInvalidTransition, and the worker
+// acknowledges without reprocessing.
 func (r *JobRepository) MarkProcessing(ctx context.Context, id uuid.UUID) error {
 	return r.transition(ctx, id, transitionSpec{
-		allowedFrom:   []domain.JobStatus{domain.StatusQueued},
+		allowedFrom:   []domain.JobStatus{domain.StatusQueued, domain.StatusProcessing},
 		to:            domain.StatusProcessing,
 		countsAttempt: true,
 		updates: map[string]any{

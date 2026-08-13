@@ -299,6 +299,43 @@ func TestRetryPathToDeadLetterAndBack(t *testing.T) {
 	assert.Nil(t, revived.FinishedAt)
 }
 
+// A worker that dies mid-flight leaves the job in processing with its message
+// unacknowledged. The redelivery has to be able to reclaim it, or the row
+// would stay in processing forever (docs/adr/0015).
+func TestMarkProcessingReclaimsAnAbandonedJob(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepo(t)
+	job := createQueued(t, repo, textJob())
+
+	require.NoError(t, repo.MarkProcessing(ctx, job.ID))
+	abandoned, err := repo.GetByID(ctx, job.ID)
+	require.NoError(t, err)
+
+	// Same job, still in processing: this is the redelivery arriving.
+	require.NoError(t, repo.MarkProcessing(ctx, job.ID))
+
+	reclaimed, err := repo.GetByID(ctx, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.StatusProcessing, reclaimed.Status)
+	assert.Equal(t, 2, reclaimed.Attempts, "the lost attempt still counts")
+	assert.WithinDuration(t, *abandoned.StartedAt, *reclaimed.StartedAt, 0,
+		"started_at must keep the first claim's timestamp")
+
+	// The reclaim is auditable like every other move.
+	events, err := repo.ListEvents(ctx, job.ID)
+	require.NoError(t, err)
+	last := events[len(events)-1]
+	assert.Equal(t, domain.StatusProcessing, last.ToStatus)
+	require.NotNil(t, last.FromStatus)
+	assert.Equal(t, domain.StatusProcessing, *last.FromStatus)
+
+	// A finished job is still untouchable: that is what makes at-least-once
+	// delivery safe.
+	require.NoError(t, repo.MarkSucceeded(ctx, job.ID, json.RawMessage(`{"ok":true}`)))
+	err = repo.MarkProcessing(ctx, job.ID)
+	require.ErrorIs(t, err, domain.ErrInvalidTransition)
+}
+
 func TestMarkFailedIsTerminalWithoutRetry(t *testing.T) {
 	ctx := context.Background()
 	repo := newRepo(t)
@@ -361,12 +398,62 @@ func TestMarkNotEnqueuedRefusesAClaimedJob(t *testing.T) {
 	assert.ErrorIs(t, err, domain.ErrInvalidTransition)
 }
 
-// Two workers receiving the same message must not both process it: exactly
-// one claim wins, the rest learn the job moved on.
-func TestConcurrentMarkProcessingHasOneWinner(t *testing.T) {
+// Claiming is serialised by the row lock: with the reclaim of docs/adr/0015
+// several workers may hold the job over time, but never at the same instant
+// and never with a lost update — every claim is counted exactly once and
+// recorded exactly once.
+func TestConcurrentMarkProcessingSerialisesClaims(t *testing.T) {
 	ctx := context.Background()
 	repo := newRepo(t)
 	job := createQueued(t, repo, textJob())
+
+	const workers = 8
+
+	warmPool(t, workers)
+
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[i] = repo.MarkProcessing(ctx, job.ID)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+
+	claimed, err := repo.GetByID(ctx, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, domain.StatusProcessing, claimed.Status)
+	assert.Equal(t, workers, claimed.Attempts, "every claim must be counted exactly once")
+
+	events, err := repo.ListEvents(ctx, job.ID)
+	require.NoError(t, err)
+	assert.Len(t, events, workers, "every claim must be recorded exactly once")
+
+	attempts := make(map[int]bool, workers)
+	for _, event := range events {
+		require.NotNil(t, event.Attempt)
+		assert.False(t, attempts[*event.Attempt], "attempt %d recorded twice", *event.Attempt)
+		attempts[*event.Attempt] = true
+	}
+}
+
+// What no race may undo is the finish: a job that succeeded is closed for
+// good, so a redelivery can never process it a second time (invariant 1).
+func TestConcurrentCompletionHasOneWinner(t *testing.T) {
+	ctx := context.Background()
+	repo := newRepo(t)
+	job := createQueued(t, repo, textJob())
+	require.NoError(t, repo.MarkProcessing(ctx, job.ID))
 
 	const workers = 8
 
@@ -386,7 +473,7 @@ func TestConcurrentMarkProcessingHasOneWinner(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			errs[i] = repo.MarkProcessing(ctx, job.ID)
+			errs[i] = repo.MarkSucceeded(ctx, job.ID, json.RawMessage(`{"ok":true}`))
 		}()
 	}
 	close(start)
@@ -400,16 +487,15 @@ func TestConcurrentMarkProcessingHasOneWinner(t *testing.T) {
 		}
 		require.ErrorIs(t, err, domain.ErrInvalidTransition)
 	}
-	assert.Equal(t, 1, won, "exactly one worker may claim the job")
+	assert.Equal(t, 1, won, "exactly one worker may finish the job")
 
-	claimed, err := repo.GetByID(ctx, job.ID)
-	require.NoError(t, err)
-	assert.Equal(t, domain.StatusProcessing, claimed.Status)
-	assert.Equal(t, 1, claimed.Attempts, "the attempt counter must be raised once")
+	// And a redelivery arriving afterwards cannot reopen it.
+	require.ErrorIs(t, repo.MarkProcessing(ctx, job.ID), domain.ErrInvalidTransition)
 
-	events, err := repo.ListEvents(ctx, job.ID)
+	done, err := repo.GetByID(ctx, job.ID)
 	require.NoError(t, err)
-	assert.Len(t, events, 1, "only the winning claim may be recorded")
+	assert.Equal(t, domain.StatusSucceeded, done.Status)
+	assert.Equal(t, 1, done.Attempts)
 }
 
 // A rejected move must leave no trace at all — status, counters and audit

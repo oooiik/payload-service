@@ -1,7 +1,6 @@
 // Command worker consumes jobs from NATS JetStream and drives them through
-// the external processing service. At this stage it only wires configuration,
-// logging and its probe listener — message consumption arrives in phases 3
-// and 6.
+// the external processing service, recording every outcome in PostgreSQL. It
+// serves no business API: its HTTP listener carries probes and /metrics only.
 package main
 
 import (
@@ -13,9 +12,17 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/oooiik/payload-service/internal/config"
+	"github.com/oooiik/payload-service/internal/httpapi"
+	"github.com/oooiik/payload-service/internal/httpapi/handler"
+	"github.com/oooiik/payload-service/internal/objectstore"
 	"github.com/oooiik/payload-service/internal/observability"
+	"github.com/oooiik/payload-service/internal/processor"
+	natsqueue "github.com/oooiik/payload-service/internal/queue/nats"
+	"github.com/oooiik/payload-service/internal/repository/postgres"
+	"github.com/oooiik/payload-service/internal/worker"
 )
 
 func main() {
@@ -36,23 +43,85 @@ func run() error {
 	logger := observability.NewLogger(cfg.App)
 	slog.SetDefault(logger)
 
-	// The worker exposes no business API: this listener carries probes and
-	// /metrics only (SYSTEM_DESIGN 9.6).
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", handleHealthz)
+	// The signal context guards startup too: a pod killed while waiting for a
+	// dependency must exit instead of hanging on a dial.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	shutdownTracing, err := observability.InitTracing(ctx, cfg.App, cfg.OTel)
+	if err != nil {
+		return err
+	}
+	defer shutdownProvider(logger, shutdownTracing, cfg.HTTP.ShutdownTimeout)
+
+	db, err := postgres.Open(ctx, cfg.Postgres)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := postgres.Close(db); closeErr != nil {
+			logger.Error("failed to close the database", slog.Any("error", closeErr))
+		}
+	}()
+
+	// The worker only ever reads from the bucket, so it does not create one:
+	// EnsureBucket belongs to the service that uploads.
+	store, err := objectstore.New(ctx, cfg.S3)
+	if err != nil {
+		return err
+	}
+
+	conn, err := natsqueue.Connect(ctx, cfg.NATS, cfg.App.ServiceName, logger)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	// Idempotent, and both services do it: an installation must come up in any
+	// order, and the consumer below cannot bind to a stream that is missing.
+	if streamErr := conn.EnsureStreams(ctx); streamErr != nil {
+		return streamErr
+	}
+
+	proc, err := processor.New(cfg.Processor, logger)
+	if err != nil {
+		return err
+	}
+
+	messages := worker.NewHandler(
+		postgres.NewJobRepository(db),
+		store,
+		proc,
+		natsqueue.NewPublisher(conn),
+		logger,
+	)
+
+	consumer, err := natsqueue.NewConsumer(ctx, conn, cfg.Worker)
+	if err != nil {
+		return err
+	}
+
+	health := handler.NewHealth(cfg.HTTP.ReadyzTimeout,
+		handler.Probe{Name: "postgres", Check: func(ctx context.Context) error { return postgres.Ping(ctx, db) }},
+		handler.Probe{Name: "objectstore", Check: store.Ping},
+		handler.Probe{Name: "nats", Check: conn.Ping},
+	)
 
 	srv := &http.Server{
-		Addr:         cfg.Worker.Addr(),
-		Handler:      mux,
+		Addr: cfg.Worker.Addr(),
+		Handler: httpapi.NewProbeRouter(httpapi.ProbeDeps{
+			Config:  cfg,
+			Logger:  logger,
+			Metrics: observability.NewMetrics(),
+			Health:  health,
+		}),
 		ReadTimeout:  cfg.HTTP.ReadTimeout,
 		WriteTimeout: cfg.HTTP.WriteTimeout,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	serveErr := make(chan error, 1)
 	go func() {
+		// service and version are already on every record from the logger.
 		logger.InfoContext(ctx, "worker probes listening",
 			slog.String("addr", srv.Addr),
 			slog.String("env", cfg.App.Env),
@@ -64,12 +133,33 @@ func run() error {
 		close(serveErr)
 	}()
 
+	if err := consumer.Start(ctx, messages.HandlerFunc()); err != nil {
+		return err
+	}
+
 	select {
 	case err := <-serveErr:
 		return err
 	case <-ctx.Done():
 		stop() // restore default signal handling: a second SIGTERM kills us
-		logger.Info("shutdown signal received", slog.Duration("timeout", cfg.HTTP.ShutdownTimeout))
+	}
+
+	// Readiness fails first, so an orchestrator stops counting this replica
+	// before it stops taking work (SYSTEM_DESIGN.md 10.5).
+	health.StartDraining()
+	logger.Info("shutdown signal received, draining",
+		slog.Duration("delay", cfg.HTTP.ShutdownDelay),
+		slog.Duration("drain_timeout", cfg.Worker.DrainTimeout))
+	time.Sleep(cfg.HTTP.ShutdownDelay)
+
+	// Stopping the consumer is what must not be rushed: it stops fetching, then
+	// waits out the jobs already in flight. Whatever does not finish in time is
+	// left unacknowledged and redelivered to another replica (docs/adr/0015).
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), cfg.Worker.DrainTimeout)
+	defer cancelDrain()
+
+	if err := consumer.Stop(drainCtx); err != nil {
+		logger.Error("consumer did not stop cleanly", slog.Any("error", err))
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
@@ -83,8 +173,14 @@ func run() error {
 	return nil
 }
 
-func handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"ok"}`))
+// shutdownProvider flushes a telemetry provider on the way out, on a deadline
+// of its own: the process is already leaving, and a stuck exporter must not
+// keep it from doing so.
+func shutdownProvider(logger *slog.Logger, shutdown func(context.Context) error, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if err := shutdown(ctx); err != nil {
+		logger.Error("failed to shut down telemetry", slog.Any("error", err))
+	}
 }

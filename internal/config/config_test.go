@@ -139,6 +139,9 @@ func TestLoadAppliesDocumentedDefaults(t *testing.T) {
 	assert.Equal(t, 8, cfg.Worker.Concurrency)
 	assert.Equal(t, 16, cfg.Worker.FetchBatch)
 	assert.Equal(t, ":8081", cfg.Worker.Addr())
+	// Phase 6 addition (docs/adr/0015): the worker drains longer than the API
+	// shuts down, because its unit of work is longer.
+	assert.Equal(t, 45*time.Second, cfg.Worker.DrainTimeout)
 
 	assert.Equal(t, 30*time.Second, cfg.Processor.Timeout)
 	assert.InDelta(t, 0.10, cfg.Processor.FailureRate, 1e-9)

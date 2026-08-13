@@ -253,6 +253,13 @@ type WorkerConfig struct {
 	Concurrency int `env:"WORKER_CONCURRENCY" envDefault:"8"`
 	FetchBatch  int `env:"WORKER_FETCH_BATCH" envDefault:"16"`
 	HTTPPort    int `env:"WORKER_HTTP_PORT" envDefault:"8081"`
+
+	// DrainTimeout is how long a stopping worker keeps working on the messages
+	// already in flight before their contexts are cancelled and the messages
+	// are left for redelivery. It is separate from SHUTDOWN_TIMEOUT because the
+	// two services stop different things: an unfinished API request lives for
+	// seconds, a video job for tens of them. See docs/adr/0015.
+	DrainTimeout time.Duration `env:"WORKER_DRAIN_TIMEOUT" envDefault:"45s"`
 }
 
 // Addr returns the listen address of the worker's probe server.
@@ -387,6 +394,7 @@ func (c Config) Validate() error {
 		validatePositive("WORKER_CONCURRENCY", c.Worker.Concurrency),
 		validatePositive("WORKER_FETCH_BATCH", c.Worker.FetchBatch),
 		validatePort("WORKER_HTTP_PORT", c.Worker.HTTPPort),
+		validatePositiveDuration("WORKER_DRAIN_TIMEOUT", c.Worker.DrainTimeout),
 
 		validateURL("PROCESSOR_BASE_URL", c.Processor.BaseURL),
 		validatePositiveDuration("PROCESSOR_TIMEOUT", c.Processor.Timeout),

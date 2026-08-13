@@ -234,26 +234,61 @@
 
 ## Фаза 6. Воркер
 
-- [ ] `internal/worker/handler.go` — обработка одного сообщения:
-  1. извлечь trace-контекст из заголовков, открыть span `job.process`
-  2. загрузить задачу из БД; **если статус уже `succeeded` — Ack и выход** (идемпотентность при at-least-once)
-  3. `MarkProcessing`, `attempts++`, записать `job_event`
-  4. получить presigned URL (для файловых payload)
-  5. вызвать `Processor.Process` с heartbeat `Delivery.Heartbeat()` — **на каждой
+- [x] `internal/worker/handler.go` — обработка одного сообщения:
+  1. [x] извлечь trace-контекст из заголовков, открыть span `job.process`
+  2. [x] загрузить задачу из БД; **если статус уже `succeeded` — Ack и выход** (идемпотентность при at-least-once)
+        (то же для `failed` / `dead_letter` — терминальная задача не переобрабатывается)
+  3. [x] `MarkProcessing`, `attempts++`, записать `job_event`
+        (перезабор из `processing` — задача, брошенная упавшим воркером, см. `docs/adr/0015-*`)
+  4. [x] получить presigned URL (для файловых payload)
+        (перед этим `Stat`: отсутствующий объект → `ErrNonRetryable`, как требует раздел 4.2)
+  5. [x] вызвать `Processor.Process` с heartbeat `Delivery.Heartbeat()` — **на каждой
      задаче**, не только на видео: фактическое ack-окно 5s, см. `docs/adr/0011-*`
-  6. успех → `MarkSucceeded` + result в JSONB → Ack
-- [ ] Ветка ошибок:
-  - [ ] `ErrRetryable` и `attempt < max_deliver` → `MarkQueued` + `NakWithDelay(backoff[attempt])`
-  - [ ] `ErrRetryable` и `attempt >= max_deliver` → `MarkDeadLetter` + publish в `PAYLOADS_DLQ` + `Term`
-  - [ ] `ErrNonRetryable` → `MarkFailed` + `Term` (**без** retry)
-- [ ] Backoff-таблица из конфига: `5s, 15s, 60s, 300s`
-- [ ] Panic recovery внутри обработчика — паника одного сообщения не роняет воркер
-- [ ] Отдельный HTTP-сервер на `:8081` только для `/healthz`, `/readyz`, `/metrics`
-- [ ] Graceful shutdown: остановить fetch, дообработать текущие (до 45s), `Drain()`
-- [ ] `cmd/worker/main.go`
-- [ ] Unit-тесты на все ветки retry/DLQ/non-retryable с mock-процессором
+  6. [x] успех → `MarkSucceeded` + result в JSONB → Ack
+- [x] Ветка ошибок:
+  - [x] `ErrRetryable` и `attempt < max_deliver` → `MarkQueued` + `NakWithDelay(backoff[attempt])`
+  - [x] `ErrRetryable` и `attempt >= max_deliver` → `MarkDeadLetter` + publish в `PAYLOADS_DLQ` + `Term`
+  - [x] `ErrNonRetryable` → `MarkFailed` + `Term` (**без** retry)
+  - [x] отмена контекста по дедлайну остановки → `MarkQueued` + `Nak` без задержки
+        (это не отказ процессора, а наша остановка — `docs/adr/0015-*`)
+- [x] Backoff-таблица из конфига: `5s, 15s, 60s, 300s`
+- [x] Panic recovery внутри обработчика — паника одного сообщения не роняет воркер
+- [x] Отдельный HTTP-сервер на `:8081` только для `/healthz`, `/readyz`, `/metrics`
+      (`httpapi.NewProbeRouter` переиспользует `handler.Health` — одна и та же
+      логика readiness в обоих бинарях; бизнес-метрики остаются фазе 7)
+- [x] Graceful shutdown: остановить fetch, дообработать текущие (до 45s), `Drain()`
+      (`WORKER_DRAIN_TIMEOUT` — новая переменная, `docs/adr/0015-*`)
+- [x] `cmd/worker/main.go`
+- [x] Unit-тесты на все ветки retry/DLQ/non-retryable с mock-процессором
 
 **Готово когда:** при `MOCK_FAILURE_RATE=1.0` задача проходит ровно 5 попыток и уходит в `dead_letter`.
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (14.08.2026). `make lint` → 0 issues, `make test -race`
+> зелёный (3 прогона подряд без флейков), покрытие `internal/` — 84.5%
+> (`-coverpkg=./internal/...` с тегом `integration`).
+>
+> Критерий фазы проверен на живом стенде, а не в тесте: воркер с
+> `MOCK_FAILURE_RATE=1.0` провёл задачу через попытки 1→5 с задержками ровно
+> `5s → 15s → 60s → 300s` (из лога `retry_in`), затем `dead_letter` с причиной
+> в `last_error`; `PAYLOADS` опустел (Term), в `PAYLOADS_DLQ` — ровно одно
+> сообщение. Отдельно проверено на стенде: heartbeat держит доставку живой на
+> задаче в 15.0 s при фактическом ack-окне 5 s (attempt остался 1) и
+> graceful shutdown на собранном бинаре — SIGTERM → `readyz` 503 → пауза 5 s →
+> дообработка задачи в полёте (15.0 s) → «consumer stopped, all in-flight
+> messages finished» → «worker stopped».
+>
+> Решения фазы, вынесенные в `docs/adr/0015-worker-execution-model.md`:
+> переход `processing → processing` (без него недостижим e2e-сценарий №9
+> раздела 12 — задача, брошенная упавшим воркером, висит вечно),
+> интерфейс `worker.Delivery` + адаптер над `natsqueue.Delivery`,
+> `WORKER_DRAIN_TIMEOUT=45s` (новая переменная сверх раздела 13),
+> `Stat` перед `Presign`, `Term` при неудачной публикации в DLQ и
+> `Nak` без задержки при отмене по дедлайну остановки.
+>
+> Замеченное, но не тронутое: в dev-стенде `air` убивает воркер через
+> `kill_delay = "2s"`, поэтому под `make dev` / `make up` полный graceful
+> shutdown не доигрывается (в прод-образе `air` нет). Лечится поднятием
+> `kill_delay` в `.air.worker.toml` ценой более медленного live-reload.
 
 ---
 
