@@ -52,7 +52,7 @@ run-worker: ## запустить worker на хосте
 test: ## unit-тесты
 	go test ./... -race
 
-test-integration: ## integration-тесты на testcontainers (появятся в фазе 1)
+test-integration: ## integration-тесты на реальных контейнерах (нужен docker)
 	go test ./... -race -tags integration -count=1
 
 test-e2e: ## e2e-тесты через docker compose (появятся в фазе 10)

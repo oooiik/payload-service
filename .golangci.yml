@@ -5,6 +5,11 @@ version: "2"
 run:
   timeout: 5m
   tests: true
+  # Файлы под тегами тоже часть кодовой базы — без этого integration- и
+  # e2e-тесты выпадали бы из проверки целиком.
+  build-tags:
+    - integration
+    - e2e
 
 linters:
   default: none

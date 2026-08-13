@@ -29,16 +29,27 @@
 
 ## Фаза 1. Доменный слой и БД
 
-- [ ] `internal/domain`: типы `Job`, `JobStatus`, `PayloadType`, машина переходов `CanTransition(from, to) bool`
-- [ ] Доменные ошибки: `ErrNotFound`, `ErrValidation`, `ErrPayloadTooLarge`, `ErrUnsupportedMedia`, `ErrRetryable`, `ErrNonRetryable`, `ErrDuplicateIdempotencyKey`
-- [ ] Миграции `migrations/000001_init.*.sql` — enum-типы, таблица `jobs`, индексы, CHECK-констрейнт (SQL из раздела 5.1)
-- [ ] Миграции `migrations/000002_job_events.*.sql`
-- [ ] `internal/repository/postgres` — GORM-модели, `JobRepository` с методами: `Create`, `GetByID`, `GetByIdempotencyKey`, `List(filter, cursor, limit)`, `UpdateStatus`, `MarkProcessing`, `MarkSucceeded`, `MarkFailed`, `MarkDeadLetter`, `AppendEvent`
-- [ ] `UpdateStatus` использует optimistic-проверку текущего статуса (`WHERE status = ?`) — защита от гонок между воркерами
-- [ ] Настройка connection pool из конфига
-- [ ] Integration-тесты репозитория на **testcontainers-go** (реальный PostgreSQL)
+- [x] `internal/domain`: типы `Job`, `JobStatus`, `PayloadType`, машина переходов `CanTransition(from, to) bool`
+- [x] Доменные ошибки: `ErrNotFound`, `ErrValidation`, `ErrPayloadTooLarge`, `ErrUnsupportedMedia`, `ErrRetryable`, `ErrNonRetryable`, `ErrDuplicateIdempotencyKey`
+      (плюс `ErrInvalidTransition` — её возвращает репозиторий при проигранной гонке)
+- [x] Миграции `migrations/000001_init.*.sql` — enum-типы, таблица `jobs`, индексы, CHECK-констрейнт (SQL из раздела 5.1)
+- [x] Миграции `migrations/000002_job_events.*.sql`
+- [x] `internal/repository/postgres` — GORM-модели, `JobRepository` с методами: `Create`, `GetByID`, `GetByIdempotencyKey`, `List(filter, cursor, limit)`, `UpdateStatus`, `MarkProcessing`, `MarkSucceeded`, `MarkFailed`, `MarkDeadLetter`, `AppendEvent`
+      (плюс `MarkQueued`, `MarkQueuedForRetry` под `POST /jobs/{id}/retry` и `ListEvents`)
+- [x] `UpdateStatus` использует optimistic-проверку текущего статуса (`WHERE status = ?`) — защита от гонок между воркерами
+- [x] Настройка connection pool из конфига
+- [x] Integration-тесты репозитория на **testcontainers-go** (реальный PostgreSQL)
 
 **Готово когда:** миграции применяются и откатываются, integration-тесты репозитория зелёные.
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (13.08.2026). `make test` и `make test-integration` зелёные
+> (3 прогона подряд без флейков), `make lint` → 0 issues, покрытие `internal/` — 81.2%.
+> Миграции применяются и откатываются циклом up → down → up на живом PostgreSQL 16.
+> `migrations/embed.go` применяет те же `*.sql` из Go — для тестов и как основа
+> для миграционного job'а; `make migrate-up` через CLI остаётся без изменений.
+> Переходы статусов защищены дважды: `SELECT ... FOR UPDATE` + `CanTransition`
+> в Go и `WHERE status IN (...)` в SQL; запись в `job_events` — в той же транзакции.
+> `.golangci.yml` теперь линтит и файлы под тегами `integration` / `e2e`.
 
 ---
 
