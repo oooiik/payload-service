@@ -7,8 +7,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,13 +86,48 @@ type PostgresConfig struct {
 }
 
 // S3Config holds the MinIO / S3 connection and presign settings.
+//
+// Endpoint and PublicEndpoint are host[:port] pairs without a scheme — the
+// transport is chosen by UseSSL, as the S3 client expects.
 type S3Config struct {
-	Endpoint   string        `env:"S3_ENDPOINT,required,notEmpty"`
-	AccessKey  string        `env:"S3_ACCESS_KEY,required,notEmpty"`
-	SecretKey  string        `env:"S3_SECRET_KEY,required,notEmpty"`
-	Bucket     string        `env:"S3_BUCKET,required,notEmpty"`
-	UseSSL     bool          `env:"S3_USE_SSL" envDefault:"false"`
+	Endpoint  string `env:"S3_ENDPOINT,required,notEmpty"`
+	AccessKey string `env:"S3_ACCESS_KEY,required,notEmpty"`
+	SecretKey string `env:"S3_SECRET_KEY,required,notEmpty"`
+	Bucket    string `env:"S3_BUCKET,required,notEmpty"`
+	UseSSL    bool   `env:"S3_USE_SSL" envDefault:"false"`
+
+	// Region must be set even against MinIO, which has only one: knowing it
+	// upfront saves the S3 client a GetBucketLocation round trip before
+	// every signature — a request the presigning client, pointed at the
+	// public endpoint, may not even be able to make from inside the cluster.
+	Region string `env:"S3_REGION" envDefault:"us-east-1"`
+
+	// PublicEndpoint is the host presigned URLs must point at when the
+	// storage is reachable under a different name from outside the cluster
+	// (in Compose the API answers on localhost while the object store is
+	// only "minio:9000" internally). Empty means "same as Endpoint".
+	PublicEndpoint string `env:"S3_PUBLIC_ENDPOINT"`
+
 	PresignTTL time.Duration `env:"S3_PRESIGN_TTL" envDefault:"15m"`
+
+	// PartSize bounds the memory a single streaming upload may hold: the S3
+	// client buffers one part at a time when the payload length is unknown.
+	PartSize int64 `env:"S3_PART_SIZE" envDefault:"16777216"`
+}
+
+// S3 part size bounds imposed by the S3 multipart API.
+const (
+	minS3PartSize = 5 * 1024 * 1024
+	maxS3PartSize = 5 * 1024 * 1024 * 1024
+)
+
+// PresignEndpoint returns the host presigned URLs must point at, falling
+// back to the internal endpoint when no public one is configured.
+func (c S3Config) PresignEndpoint() string {
+	if c.PublicEndpoint != "" {
+		return c.PublicEndpoint
+	}
+	return c.Endpoint
 }
 
 // NATSConfig holds the JetStream connection, stream and consumer settings.
@@ -180,7 +217,10 @@ func (c Config) Validate() error {
 		validatePositive("DB_MAX_OPEN_CONNS", c.Postgres.MaxOpenConns),
 		validatePositiveDuration("DB_CONN_MAX_LIFETIME", c.Postgres.ConnMaxLifetime),
 
+		validateHostPort("S3_ENDPOINT", c.S3.Endpoint, false),
+		validateHostPort("S3_PUBLIC_ENDPOINT", c.S3.PublicEndpoint, true),
 		validatePositiveDuration("S3_PRESIGN_TTL", c.S3.PresignTTL),
+		validateRange("S3_PART_SIZE", c.S3.PartSize, minS3PartSize, maxS3PartSize),
 
 		validatePositiveDuration("NATS_ACK_WAIT", c.NATS.AckWait),
 		validatePositive("NATS_MAX_DELIVER", c.NATS.MaxDeliver),
@@ -198,6 +238,9 @@ func (c Config) Validate() error {
 		validateRate("OTEL_TRACES_SAMPLER_ARG", c.OTel.TracesSamplerArg),
 	)
 
+	if strings.TrimSpace(c.S3.Region) == "" {
+		errs = append(errs, errors.New("config: S3_REGION must not be empty"))
+	}
 	if c.Postgres.MaxIdleConns < 0 {
 		errs = append(errs, fmt.Errorf("config: DB_MAX_IDLE_CONNS %d must not be negative", c.Postgres.MaxIdleConns))
 	}
@@ -234,6 +277,47 @@ func validatePositive[T int | int64](name string, v T) error {
 func validatePositiveDuration(name string, d time.Duration) error {
 	if d <= 0 {
 		return fmt.Errorf("config: %s %s must be greater than zero", name, d)
+	}
+	return nil
+}
+
+func validateRange[T int | int64](name string, v, minV, maxV T) error {
+	if v < minV || v > maxV {
+		return fmt.Errorf("config: %s %d is out of range [%d,%d]", name, v, minV, maxV)
+	}
+	return nil
+}
+
+// validateHostPort checks the "host" / "host:port" form the S3 client
+// expects. A scheme is rejected explicitly: it is the most common way to
+// misconfigure the endpoint, and the client's own error is unhelpful.
+func validateHostPort(name, raw string, optional bool) error {
+	if raw == "" {
+		if optional {
+			return nil
+		}
+		return fmt.Errorf("config: %s must not be empty", name)
+	}
+	if strings.Contains(raw, "://") {
+		return fmt.Errorf("config: %s %q must be host[:port] without a scheme — use S3_USE_SSL to select https", name, raw)
+	}
+	if strings.ContainsAny(raw, "/? ") {
+		return fmt.Errorf("config: %s %q must be host[:port] without a path", name, raw)
+	}
+
+	host := raw
+	if h, port, err := net.SplitHostPort(raw); err == nil {
+		host = h
+		p, convErr := strconv.Atoi(port)
+		if convErr != nil {
+			return fmt.Errorf("config: %s %q has a non-numeric port", name, raw)
+		}
+		if err := validatePort(name+" port", p); err != nil {
+			return err
+		}
+	}
+	if host == "" {
+		return fmt.Errorf("config: %s %q must contain a host", name, raw)
 	}
 	return nil
 }

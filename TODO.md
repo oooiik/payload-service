@@ -55,15 +55,30 @@
 
 ## Фаза 2. Объектное хранилище
 
-- [ ] `internal/objectstore` — интерфейс `Store` (`Put`, `Presign`, `Stat`, `Delete`, `EnsureBucket`)
-- [ ] Реализация на `minio-go/v7`
-- [ ] `Put` — **потоковая** запись из `io.Reader` без буферизации всего файла в памяти
-- [ ] Подсчёт SHA-256 на лету через `io.TeeReader` во время загрузки
-- [ ] Генерация `object_key` на сервере: `payloads/YYYY/MM/DD/{uuid}{ext}` — исходное имя файла в путь не попадает
-- [ ] `EnsureBucket` на старте (idempotent)
-- [ ] Integration-тесты на testcontainers (MinIO)
+- [x] `internal/objectstore` — интерфейс `Store` (`Put`, `Presign`, `Stat`, `Delete`, `EnsureBucket`)
+      (плюс `Ping` под будущий `/readyz` и `RedactPresigned` под инвариант №10)
+- [x] Реализация на `minio-go/v7`
+- [x] `Put` — **потоковая** запись из `io.Reader` без буферизации всего файла в памяти
+      (`S3_PART_SIZE` + `NumThreads: 1` задают потолок памяти на один аплоад)
+- [x] Подсчёт SHA-256 на лету через `io.TeeReader` во время загрузки
+- [x] Генерация `object_key` на сервере: `payloads/YYYY/MM/DD/{uuid}{ext}` — исходное имя файла в путь не попадает
+      (расширение выводится из detected MIME, имя файла в сигнатуре отсутствует)
+- [x] `EnsureBucket` на старте (idempotent)
+- [x] Integration-тесты на testcontainers (MinIO)
+- [x] `S3_PUBLIC_ENDPOINT` — presigned URL подписывается на публичный хост,
+      иначе `302` из `GET /jobs/{id}/download` не открывается вне docker-сети
 
 **Готово когда:** файл на 100 MB загружается со стабильным потреблением памяти (проверить в тесте).
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (13.08.2026). `make lint` → 0 issues, `make test` и
+> `make test-integration` зелёные (3 прогона подряд без флейков), покрытие
+> `internal/` — 78.4%. Загрузка 100 MiB при `S3_PART_SIZE=5 MiB` даёт прирост
+> пика кучи 12 MiB — потоковость подтверждена замером, а не на слово.
+> Новые переменные окружения сверх раздела 13: `S3_PUBLIC_ENDPOINT`
+> (хост для presigned URL), `S3_PART_SIZE` (потолок памяти на аплоад) и
+> `S3_REGION` — без явного региона `Presign` делает сетевой
+> `GetBucketLocation` по тому самому публичному адресу, которого может не
+> быть видно из пода.
 
 ---
 

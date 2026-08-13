@@ -61,6 +61,10 @@ func TestLoadAppliesDocumentedDefaults(t *testing.T) {
 
 	assert.False(t, cfg.S3.UseSSL)
 	assert.Equal(t, 15*time.Minute, cfg.S3.PresignTTL)
+	assert.Equal(t, int64(16777216), cfg.S3.PartSize)
+	assert.Equal(t, "us-east-1", cfg.S3.Region)
+	assert.Empty(t, cfg.S3.PublicEndpoint)
+	assert.Equal(t, "minio:9000", cfg.S3.PresignEndpoint())
 
 	assert.Equal(t, "PAYLOADS", cfg.NATS.Stream)
 	assert.Equal(t, "PAYLOADS_DLQ", cfg.NATS.DLQStream)
@@ -90,6 +94,8 @@ func TestLoadReadsOverrides(t *testing.T) {
 		"MOCK_FAILURE_RATE":  "0",
 		"WORKER_CONCURRENCY": "32",
 		"TRUSTED_PROXIES":    "10.0.0.0/8,192.168.0.0/16",
+		"S3_PUBLIC_ENDPOINT": "localhost:9000",
+		"S3_PART_SIZE":       "5242880",
 	})
 
 	cfg, err := config.Load()
@@ -104,6 +110,11 @@ func TestLoadReadsOverrides(t *testing.T) {
 	assert.Zero(t, cfg.Processor.FailureRate)
 	assert.Equal(t, 32, cfg.Worker.Concurrency)
 	assert.Equal(t, []string{"10.0.0.0/8", "192.168.0.0/16"}, cfg.HTTP.TrustedProxies)
+
+	// A configured public endpoint wins over the internal one: presigned
+	// URLs must resolve for the client, not for the pod that signed them.
+	assert.Equal(t, "localhost:9000", cfg.S3.PresignEndpoint())
+	assert.Equal(t, int64(5242880), cfg.S3.PartSize)
 }
 
 func TestLoadFailsOnMissingRequired(t *testing.T) {
@@ -195,6 +206,30 @@ func TestValidateRejectsSemanticErrors(t *testing.T) {
 		"zero max deliver": {
 			overrides: map[string]string{"NATS_MAX_DELIVER": "0"},
 			wantMsg:   "NATS_MAX_DELIVER",
+		},
+		"s3 endpoint with scheme": {
+			overrides: map[string]string{"S3_ENDPOINT": "http://minio:9000"},
+			wantMsg:   "S3_ENDPOINT",
+		},
+		"s3 endpoint with path": {
+			overrides: map[string]string{"S3_ENDPOINT": "minio:9000/payloads"},
+			wantMsg:   "S3_ENDPOINT",
+		},
+		"s3 public endpoint with scheme": {
+			overrides: map[string]string{"S3_PUBLIC_ENDPOINT": "https://cdn.example.com"},
+			wantMsg:   "S3_PUBLIC_ENDPOINT",
+		},
+		"part size below the s3 minimum": {
+			overrides: map[string]string{"S3_PART_SIZE": "1048576"},
+			wantMsg:   "S3_PART_SIZE",
+		},
+		"empty s3 region": {
+			overrides: map[string]string{"S3_REGION": " "},
+			wantMsg:   "S3_REGION",
+		},
+		"part size above the s3 maximum": {
+			overrides: map[string]string{"S3_PART_SIZE": "6442450944"},
+			wantMsg:   "S3_PART_SIZE",
 		},
 	}
 
