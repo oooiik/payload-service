@@ -1,0 +1,237 @@
+# TODO — план реализации Payload Processing Service
+
+> Спецификация: `SYSTEM_DESIGN.md`. Правила работы: `CLAUDE.md`.
+> Выполнять **строго по фазам**. После каждой фазы: `make lint && make test`,
+> затем отдельный коммит. Не переходить к следующей фазе, пока текущая не зелёная.
+
+---
+
+## Фаза 0. Каркас проекта
+
+- [x] `go mod init github.com/<owner>/payload-service`, Go 1.23+
+- [x] Создать структуру каталогов по разделу 14 System Design
+      (Dockerfile и compose оставлены в корне — см. `docs/adr/0010-*`)
+- [x] `.gitignore`, `.env.example`, `.golangci.yml` (enable: govet, staticcheck, errcheck, gosec, revive, ineffassign, bodyclose, contextcheck)
+- [x] `Makefile` с целями: `build`, `run-api`, `run-worker`, `lint`, `test`, `test-integration`, `test-e2e`, `up`, `down`, `logs`, `migrate-up`, `migrate-down`, `smoke`, `docker-build`, `helm-lint`, `openapi-validate`
+- [x] `internal/config` — парсинг env (`caarlos0/env` или ручной), валидация обязательных полей, fail-fast, unit-тесты
+- [x] `internal/observability/logger.go` — `log/slog` JSON handler, поля `service`, `version`, автоинъекция `trace_id`/`span_id` из контекста
+
+**Готово когда:** `make build` собирает оба бинаря, `make lint` чистый.
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (13.08.2026). `make build` → `bin/api` + `bin/worker`;
+> `make lint` → 0 issues; `make test -race` → зелёный; `make dev` поднимает оба
+> сервиса, `/healthz` на `:8080` и `:8081` отвечают 200, в логах JSON с полями
+> `service` / `version` / `trace_id`.
+> Отклонение от раздела 14 System Design (Dockerfile и compose в корне)
+> зафиксировано в `docs/adr/0010-dockerfile-and-compose-in-repo-root.md`.
+
+---
+
+## Фаза 1. Доменный слой и БД
+
+- [ ] `internal/domain`: типы `Job`, `JobStatus`, `PayloadType`, машина переходов `CanTransition(from, to) bool`
+- [ ] Доменные ошибки: `ErrNotFound`, `ErrValidation`, `ErrPayloadTooLarge`, `ErrUnsupportedMedia`, `ErrRetryable`, `ErrNonRetryable`, `ErrDuplicateIdempotencyKey`
+- [ ] Миграции `migrations/000001_init.*.sql` — enum-типы, таблица `jobs`, индексы, CHECK-констрейнт (SQL из раздела 5.1)
+- [ ] Миграции `migrations/000002_job_events.*.sql`
+- [ ] `internal/repository/postgres` — GORM-модели, `JobRepository` с методами: `Create`, `GetByID`, `GetByIdempotencyKey`, `List(filter, cursor, limit)`, `UpdateStatus`, `MarkProcessing`, `MarkSucceeded`, `MarkFailed`, `MarkDeadLetter`, `AppendEvent`
+- [ ] `UpdateStatus` использует optimistic-проверку текущего статуса (`WHERE status = ?`) — защита от гонок между воркерами
+- [ ] Настройка connection pool из конфига
+- [ ] Integration-тесты репозитория на **testcontainers-go** (реальный PostgreSQL)
+
+**Готово когда:** миграции применяются и откатываются, integration-тесты репозитория зелёные.
+
+---
+
+## Фаза 2. Объектное хранилище
+
+- [ ] `internal/objectstore` — интерфейс `Store` (`Put`, `Presign`, `Stat`, `Delete`, `EnsureBucket`)
+- [ ] Реализация на `minio-go/v7`
+- [ ] `Put` — **потоковая** запись из `io.Reader` без буферизации всего файла в памяти
+- [ ] Подсчёт SHA-256 на лету через `io.TeeReader` во время загрузки
+- [ ] Генерация `object_key` на сервере: `payloads/YYYY/MM/DD/{uuid}{ext}` — исходное имя файла в путь не попадает
+- [ ] `EnsureBucket` на старте (idempotent)
+- [ ] Integration-тесты на testcontainers (MinIO)
+
+**Готово когда:** файл на 100 MB загружается со стабильным потреблением памяти (проверить в тесте).
+
+---
+
+## Фаза 3. Очередь NATS JetStream
+
+- [ ] `internal/queue/nats` — `EnsureStreams()`: создание `PAYLOADS` (WorkQueue, File) и `PAYLOADS_DLQ` по параметрам из раздела 7.1
+- [ ] `Publisher.Publish(ctx, msg)` — субъект `payloads.process.{type}`, заголовок `Nats-Msg-Id = job_id` (дедупликация), инъекция `traceparent` через `propagation.TraceContext`
+- [ ] `Consumer` — pull-подписка, durable, `MaxAckPending`, конкурентная обработка (`WORKER_CONCURRENCY` горутин)
+- [ ] Извлечение trace-контекста из заголовков сообщения на стороне консьюмера
+- [ ] Helper'ы: `Ack`, `NakWithDelay(backoff[attempt])`, `Term`, `InProgress` (heartbeat каждые 30s для долгих задач)
+- [ ] Reconnect-хендлеры с логированием, `MaxReconnects: -1`
+- [ ] Integration-тесты на testcontainers (NATS): publish → consume → ack; проверка redelivery после NAK
+
+**Готово когда:** тест подтверждает сквозную передачу trace_id через сообщение.
+
+---
+
+## Фаза 4. REST API
+
+- [ ] `internal/httpapi/router.go` — Gin, регистрация middleware в порядке: recovery → request_id → otelgin → logging → metrics → maxbody → ratelimit → cors
+- [ ] `middleware/maxbody.go` — `http.MaxBytesReader` с лимитом `MAX_UPLOAD_BYTES`
+- [ ] `middleware/ratelimit.go` — token bucket per IP, отдельный лимит для `POST /jobs`, заголовки `Retry-After` / `X-RateLimit-*`
+- [ ] `middleware/errors.go` — единый обработчик, формат **RFC 9457 Problem Details**, `trace_id` в теле и в `X-Trace-Id`
+- [ ] `handler/jobs.go: Create` — поддержка **обоих** content-type:
+  - [ ] `application/json` → только текст
+  - [ ] `multipart/form-data` → через `Request.MultipartReader()` (**потоково**, не `c.FormFile`)
+- [ ] Валидация: размер, whitelist MIME, детекция типа по magic bytes (`http.DetectContentType` по первым 512 байтам) со сверкой с заявленным content-type
+- [ ] Обработка `Idempotency-Key`: при конфликте UNIQUE — вернуть существующую задачу с `200` вместо `202`
+- [ ] `internal/service/job_service.go` — оркестрация: validate → upload в S3 → insert в БД → publish в NATS
+- [ ] **Компенсация:** если publish упал после insert — пометить задачу `failed` с понятной ошибкой; если insert упал после upload — удалить объект из S3
+- [ ] `handler/jobs.go`: `GetByID`, `List` (курсорная пагинация по `created_at,id`; фильтры `status`, `type`), `Download` (302 на presigned URL), `Retry`
+- [ ] `handler/health.go` — `/healthz`; `/readyz` с параллельной проверкой PG + MinIO + NATS, таймаут 2s, детализация по зависимостям
+- [ ] `/metrics` — Prometheus handler
+- [ ] Graceful shutdown: SIGTERM → readyz=503 → пауза `SHUTDOWN_DELAY` → `Server.Shutdown`
+- [ ] `cmd/api/main.go` — сборка зависимостей, старт, обработка сигналов
+- [ ] Unit-тесты хендлеров (`httptest`) на все коды ответов: 202, 200, 400, 404, 413, 415, 422, 429
+
+**Готово когда:** `curl` создаёт задачу и получает её по ID; все коды ошибок покрыты тестами.
+
+---
+
+## Фаза 5. Мок внешнего сервиса (WireMock)
+
+- [ ] `deploy/wiremock/mappings/` — маппинги по разделу 8:
+  - [ ] `process-text.json`, `process-image.json`, `process-document.json`, `process-video.json` — матчинг по `matchesJsonPath` на поле `type`, `delayDistribution` типа `lognormal`, `response-template` transformer
+  - [ ] `scenario-fail.json` (priority 1) — заголовок `X-Mock-Scenario: fail` → 503
+  - [ ] `scenario-timeout.json` (priority 1) — `timeout` → 200 с `fixedDelay: 60000`
+  - [ ] `scenario-slow.json` (priority 1) — `slow` → 200 с `fixedDelay: 15000`
+  - [ ] `scenario-reject.json` (priority 1) — `reject` → 422 (non-retryable)
+- [ ] `internal/processor` — интерфейс `Processor` + HTTP-реализация на `otelhttp`
+- [ ] Таймаут `PROCESSOR_TIMEOUT`, ограничение размера тела ответа, connection pooling
+- [ ] Классификатор ошибок: 5xx / timeout / network / 429 → `ErrRetryable`; 4xx (кроме 429) → `ErrNonRetryable`
+- [ ] Инъекция `X-Mock-Scenario` на основе `MOCK_*_RATE` (при всех rate=0 поведение полностью детерминированное)
+- [ ] Mock-реализация `Processor` для unit-тестов воркера
+
+**Готово когда:** `curl -X POST wiremock:8080/process -d '{"type":"image"}'` возвращает ожидаемый JSON с задержкой.
+
+---
+
+## Фаза 6. Воркер
+
+- [ ] `internal/worker/handler.go` — обработка одного сообщения:
+  1. извлечь trace-контекст из заголовков, открыть span `job.process`
+  2. загрузить задачу из БД; **если статус уже `succeeded` — Ack и выход** (идемпотентность при at-least-once)
+  3. `MarkProcessing`, `attempts++`, записать `job_event`
+  4. получить presigned URL (для файловых payload)
+  5. вызвать `Processor.Process` с heartbeat `InProgress()` каждые 30s
+  6. успех → `MarkSucceeded` + result в JSONB → Ack
+- [ ] Ветка ошибок:
+  - [ ] `ErrRetryable` и `attempt < max_deliver` → `MarkQueued` + `NakWithDelay(backoff[attempt])`
+  - [ ] `ErrRetryable` и `attempt >= max_deliver` → `MarkDeadLetter` + publish в `PAYLOADS_DLQ` + `Term`
+  - [ ] `ErrNonRetryable` → `MarkFailed` + `Term` (**без** retry)
+- [ ] Backoff-таблица из конфига: `5s, 15s, 60s, 300s`
+- [ ] Panic recovery внутри обработчика — паника одного сообщения не роняет воркер
+- [ ] Отдельный HTTP-сервер на `:8081` только для `/healthz`, `/readyz`, `/metrics`
+- [ ] Graceful shutdown: остановить fetch, дообработать текущие (до 45s), `Drain()`
+- [ ] `cmd/worker/main.go`
+- [ ] Unit-тесты на все ветки retry/DLQ/non-retryable с mock-процессором
+
+**Готово когда:** при `MOCK_FAILURE_RATE=1.0` задача проходит ровно 5 попыток и уходит в `dead_letter`.
+
+---
+
+## Фаза 7. Наблюдаемость
+
+- [ ] `internal/observability/otel.go` — инициализация TracerProvider и MeterProvider, OTLP gRPC экспортёр, resource-атрибуты (`service.name`, `service.version`, `deployment.environment`), graceful shutdown провайдеров
+- [ ] Подключить инструментацию: `otelgin`, GORM otel-плагин, `otelhttp` для процессора и MinIO
+- [ ] `internal/observability/metrics.go` — регистрация **всех** метрик из раздела 9.3 (HTTP RED, бизнес, инфраструктурные)
+- [ ] Экспорт `queue_pending_messages` — периодический опрос `ConsumerInfo().NumPending` (раз в 15s)
+- [ ] Инъекция `trace_id` / `span_id` в каждую лог-запись через slog handler
+- [ ] `deploy/observability/otel-collector-config.yaml` — receivers: otlp; exporters: otlp/jaeger, prometheus; processors: batch, memory_limiter
+- [ ] `prometheus.yml` — scrape api, worker, otel-collector
+- [ ] `loki-config.yaml`, `promtail-config.yaml` — сбор логов контейнеров, парсинг JSON, лейбл `trace_id`
+- [ ] Grafana provisioning: datasources (Prometheus, Loki, Jaeger) + `derivedFields` в Loki для перехода в Jaeger по `trace_id`
+- [ ] 4 дашборда в JSON (раздел 9.5): API Overview, Processing Pipeline, External Processor, Runtime & Infra
+
+**Готово когда:** один запрос виден как **сквозной трейс** в Jaeger (api → NATS → worker → wiremock), и по его `trace_id` находятся логи в Loki.
+
+---
+
+## Фаза 8. Docker и Compose
+
+- [ ] `deploy/docker/Dockerfile.api` и `Dockerfile.worker` — multi-stage, `CGO_ENABLED=0`, distroless nonroot, версия через `-ldflags -X`
+- [ ] `.dockerignore`
+- [ ] `deploy/compose/docker-compose.yml` — весь стек: api (2 реплики + nginx), worker (2 реплики), postgres, minio + createbuckets, nats (JetStream), wiremock, otel-collector, jaeger, prometheus, loki, promtail, grafana
+- [ ] `healthcheck` для всех зависимостей + `depends_on: condition: service_healthy`
+- [ ] Отдельный сервис `migrate` — прогон миграций до старта api/worker
+- [ ] `make up` / `make down` / `make logs`
+- [ ] `make smoke` — скрипт: загрузить sample-файл, дождаться `succeeded`, проверить `/metrics`
+
+**Готово когда:** `make up && make smoke` проходит на чистой машине с нуля.
+
+---
+
+## Фаза 9. Helm chart
+
+- [ ] `deploy/helm/payload-service/Chart.yaml` + зависимости (postgresql, minio, nats)
+- [ ] `values.yaml` (dev) и `values-prod.yaml`
+- [ ] Deployments для api и worker: probes, resources, securityContext (`runAsNonRoot`, `readOnlyRootFilesystem`, `drop: [ALL]`), `RollingUpdate maxUnavailable: 0`, `terminationGracePeriodSeconds: 60`, `topologySpreadConstraints`
+- [ ] Service, Ingress, ConfigMap, Secret
+- [ ] HPA для api (2–10) и worker (2–20) по CPU 70% / Memory 80% + `behavior` (быстрый scaleUp, медленный scaleDown)
+- [ ] PodDisruptionBudget `minAvailable: 1`
+- [ ] `migration-job.yaml` — Helm hook `pre-install,pre-upgrade` с `hook-delete-policy`
+- [ ] `ServiceMonitor` для Prometheus Operator
+- [ ] `NetworkPolicy` (опционально)
+- [ ] `helm lint` и `helm template` — без ошибок; проверить установку в kind/minikube
+
+**Готово когда:** `helm install` поднимает рабочий сервис, `kubectl scale` увеличивает throughput.
+
+---
+
+## Фаза 10. Тесты
+
+- [ ] Integration-тесты (testcontainers): репозиторий, objectstore, queue — тег `//go:build integration`
+- [ ] E2E-тесты через docker-compose — тег `//go:build e2e`, **все 10 сценариев** из раздела 12
+- [ ] Тестовые фикстуры: sample.txt, sample.jpg, sample.pdf, sample.mp4 (небольшие, ≤ 2 MB)
+- [ ] Проверка покрытия ≥ 70% по `internal/`: `make coverage`
+- [ ] Убедиться, что тесты стабильны (прогнать `make test` 3 раза подряд, без флейков)
+
+**Готово когда:** `make test && make test-integration && make test-e2e` — всё зелёное.
+
+---
+
+## Фаза 11. Документация (на русском языке)
+
+- [ ] `docs/openapi.yaml` — OpenAPI 3.1: все эндпоинты, оба варианта `POST /jobs` (JSON и multipart), схемы, примеры, Problem Details, все коды ошибок. Провалидировать (`make openapi-validate`)
+- [ ] `docs/SYSTEM_DESIGN.md` — перенести и, при необходимости, актуализировать по факту реализации
+- [ ] `docs/adr/0001..0009-*.md` — все ADR из раздела 15 в формате Контекст → Решение → Альтернативы → Последствия
+- [ ] `docs/diagrams/` — Mermaid: компонентная схема, sequence happy path, sequence retry/DLQ, машина состояний
+- [ ] `README.md` — на русском:
+  - [ ] что делает сервис (2 абзаца) + компонентная схема
+  - [ ] быстрый старт: `make up` → `make smoke` (≤ 5 минут с нуля)
+  - [ ] примеры `curl` для всех эндпоинтов, включая загрузку файла
+  - [ ] таблица URL: Grafana :3000, Jaeger :16686, Prometheus :9090, MinIO :9001, WireMock :8081
+  - [ ] «Что смотреть проверяющему»: конкретные шаги — как увидеть сквозной трейс, как воспроизвести DLQ, как убедиться в масштабируемости
+  - [ ] таблица всех переменных окружения
+  - [ ] раздел про масштабирование и деплой в k8s
+  - [ ] честный раздел «Ограничения и что дальше» (auth, KEDA, распределённый rate limit, антивирус)
+- [ ] Скриншоты дашбордов и трейса в `docs/screenshots/` (сильно повышает оценку тестового)
+
+**Готово когда:** человек, впервые открывший репозиторий, запускает и проверяет всё по README без вопросов.
+
+---
+
+## Фаза 12. Финальная проверка
+
+- [ ] `golangci-lint run` — 0 замечаний
+- [ ] `go vet ./...`, `gosec ./...` — чисто
+- [ ] Все пункты «Критериев приёмки» (раздел 16 System Design) отмечены
+- [ ] `git log` — осмысленные коммиты по фазам (Conventional Commits)
+- [ ] Проверить, что в репозитории **нет** реальных секретов; `.env` в `.gitignore`, есть `.env.example`
+- [ ] Свежий клон репозитория → `make up && make smoke` работает
+
+---
+
+## Порядок исполнения
+
+Фазы 0 → 1 → 2 → 3 строго последовательны (зависимости).
+Фазы 4 и 5 можно делать параллельно. Фаза 6 требует 3, 4, 5.
+Фаза 7 пронизывает 4 и 6 — но выделена отдельно, чтобы сначала заработала
+бизнес-логика, а затем на неё аккуратно легла телеметрия.
+Фазы 8–12 — финальные, строго последовательно.
