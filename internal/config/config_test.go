@@ -1,6 +1,9 @@
 package config_test
 
 import (
+	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,15 +27,60 @@ func requiredEnv() map[string]string {
 	}
 }
 
-// setEnv applies the required variables plus the given overrides.
+// setEnv gives the test a clean environment: everything config reads is
+// removed first, then the required variables and the given overrides are set.
 func setEnv(t *testing.T, overrides map[string]string) {
 	t.Helper()
+
+	clearConfigEnv(t)
 	for k, v := range requiredEnv() {
 		t.Setenv(k, v)
 	}
 	for k, v := range overrides {
 		t.Setenv(k, v)
 	}
+}
+
+// clearConfigEnv unsets every variable Config declares, restoring it when the
+// test ends.
+//
+// Without it these tests are not hermetic: `make test` includes and exports
+// .env, so a developer's local settings decide what "the default" looks like —
+// S3_PUBLIC_ENDPOINT alone is enough to fail the defaults test. The names are
+// read from the struct tags rather than listed here, so a new variable is
+// covered the moment it is declared.
+func clearConfigEnv(t *testing.T) {
+	t.Helper()
+
+	for _, name := range envNames(reflect.TypeOf(config.Config{})) {
+		value, ok := os.LookupEnv(name)
+		if !ok {
+			continue
+		}
+		require.NoError(t, os.Unsetenv(name))
+		t.Cleanup(func() { require.NoError(t, os.Setenv(name, value)) })
+	}
+}
+
+// envNames collects the variable names from the `env` struct tags of t and of
+// every struct nested in it.
+func envNames(t reflect.Type) []string {
+	var names []string
+
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if field.Type.Kind() == reflect.Struct {
+			names = append(names, envNames(field.Type)...)
+			continue
+		}
+		// The tag carries options after the name: "NAME,required,notEmpty".
+		if tag, ok := field.Tag.Lookup("env"); ok {
+			if name, _, _ := strings.Cut(tag, ","); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
 
 func TestLoadAppliesDocumentedDefaults(t *testing.T) {
@@ -94,6 +142,15 @@ func TestLoadAppliesDocumentedDefaults(t *testing.T) {
 
 	assert.Equal(t, 30*time.Second, cfg.Processor.Timeout)
 	assert.InDelta(t, 0.10, cfg.Processor.FailureRate, 1e-9)
+	assert.InDelta(t, 0.05, cfg.Processor.TimeoutRate, 1e-9)
+	assert.InDelta(t, 0.10, cfg.Processor.SlowRate, 1e-9)
+	// Phase 5 additions (docs/adr/0014). The reject scenario is off by
+	// default: it exists for e2e coverage of the non-retryable branch, not for
+	// everyday traffic.
+	assert.Zero(t, cfg.Processor.RejectRate)
+	assert.InDelta(t, 0.25, cfg.Processor.ScenarioRatesSum(), 1e-9)
+	assert.Equal(t, int64(1048576), cfg.Processor.MaxResponseBytes)
+	assert.Equal(t, 32, cfg.Processor.MaxIdleConnsPerHost)
 
 	assert.Equal(t, "parentbased_traceidratio", cfg.OTel.TracesSampler)
 	assert.InDelta(t, 1.0, cfg.OTel.TracesSamplerArg, 1e-9)
@@ -146,6 +203,22 @@ func TestLoadReadsOverrides(t *testing.T) {
 	// URLs must resolve for the client, not for the pod that signed them.
 	assert.Equal(t, "localhost:9000", cfg.S3.PresignEndpoint())
 	assert.Equal(t, int64(5242880), cfg.S3.PartSize)
+}
+
+// Rates that fill the scale exactly are legal — every request then carries a
+// scenario. The check has to survive the rounding error of adding four decimal
+// fractions, which sum to 1.0000000000000002 in binary floating point.
+func TestLoadAcceptsScenarioRatesSummingToOne(t *testing.T) {
+	setEnv(t, map[string]string{
+		"MOCK_FAILURE_RATE": "0.1",
+		"MOCK_TIMEOUT_RATE": "0.2",
+		"MOCK_SLOW_RATE":    "0.3",
+		"MOCK_REJECT_RATE":  "0.4",
+	})
+
+	cfg, err := config.Load()
+	require.NoError(t, err)
+	assert.InDelta(t, 1.0, cfg.Processor.ScenarioRatesSum(), 1e-9)
 }
 
 func TestLoadFailsOnMissingRequired(t *testing.T) {
@@ -261,6 +334,29 @@ func TestValidateRejectsSemanticErrors(t *testing.T) {
 		"processor url without scheme": {
 			overrides: map[string]string{"PROCESSOR_BASE_URL": "wiremock:8080"},
 			wantMsg:   "PROCESSOR_BASE_URL",
+		},
+		"reject rate above one": {
+			overrides: map[string]string{"MOCK_REJECT_RATE": "2"},
+			wantMsg:   "MOCK_REJECT_RATE",
+		},
+		// The four rates share a single draw over [0,1), so together they may
+		// not claim more of it than there is (docs/adr/0014).
+		"scenario rates claiming more than the whole scale": {
+			overrides: map[string]string{
+				"MOCK_FAILURE_RATE": "0.5",
+				"MOCK_TIMEOUT_RATE": "0.3",
+				"MOCK_SLOW_RATE":    "0.3",
+				"MOCK_REJECT_RATE":  "0.1",
+			},
+			wantMsg: "must not exceed 1",
+		},
+		"zero response size limit": {
+			overrides: map[string]string{"PROCESSOR_MAX_RESPONSE_BYTES": "0"},
+			wantMsg:   "PROCESSOR_MAX_RESPONSE_BYTES",
+		},
+		"zero connection pool": {
+			overrides: map[string]string{"PROCESSOR_MAX_IDLE_CONNS_PER_HOST": "0"},
+			wantMsg:   "PROCESSOR_MAX_IDLE_CONNS_PER_HOST",
 		},
 		"zero max deliver": {
 			overrides: map[string]string{"NATS_MAX_DELIVER": "0"},

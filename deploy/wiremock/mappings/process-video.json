@@ -1,0 +1,22 @@
+{
+  "name": "process video payload",
+  "priority": 5,
+  "request": {
+    "method": "POST",
+    "urlPath": "/process",
+    "bodyPatterns": [
+      { "matchesJsonPath": "$[?(@.type == 'video')]" }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "body": "{\"duration_sec\":{{randomInt lower=10 upper=600}},\"keyframes\":{{randomInt lower=2 upper=120}},\"codec\":\"{{pickRandom 'h264' 'vp9' 'hevc'}}\"}",
+    "transformers": ["response-template"],
+    "delayDistribution": {
+      "type": "lognormal",
+      "median": 5500,
+      "sigma": 0.31
+    }
+  }
+}

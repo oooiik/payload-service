@@ -259,14 +259,43 @@ type WorkerConfig struct {
 func (c WorkerConfig) Addr() string { return fmt.Sprintf(":%d", c.HTTPPort) }
 
 // ProcessorConfig holds the external processing service client settings.
+//
 // The MOCK_* rates drive the X-Mock-Scenario header sent to WireMock; all
-// zeroes make the mock's behaviour fully deterministic.
+// zeroes make the mock's behaviour fully deterministic. They are shares of one
+// draw rather than independent probabilities — a request carries at most one
+// scenario header — so together they may not exceed 1. See docs/adr/0014.
 type ProcessorConfig struct {
 	BaseURL     string        `env:"PROCESSOR_BASE_URL,required,notEmpty"`
 	Timeout     time.Duration `env:"PROCESSOR_TIMEOUT" envDefault:"30s"`
 	FailureRate float64       `env:"MOCK_FAILURE_RATE" envDefault:"0.10"`
 	TimeoutRate float64       `env:"MOCK_TIMEOUT_RATE" envDefault:"0.05"`
 	SlowRate    float64       `env:"MOCK_SLOW_RATE" envDefault:"0.10"`
+
+	// RejectRate drives the fourth scenario of SYSTEM_DESIGN.md 8.3, the one
+	// the document describes but gives no variable for: a 422 that must never
+	// be retried. Its default is 0, so nothing changes unless it is asked for.
+	RejectRate float64 `env:"MOCK_REJECT_RATE" envDefault:"0"`
+
+	// MaxResponseBytes caps the result body the worker will read. The response
+	// is stored whole in jobs.result, so an unbounded one is both a memory and
+	// a database problem.
+	MaxResponseBytes int64 `env:"PROCESSOR_MAX_RESPONSE_BYTES" envDefault:"1048576"`
+
+	// MaxIdleConnsPerHost sizes the connection pool. The default transport
+	// keeps 2 idle connections per host, which makes every worker goroutine
+	// beyond the second reconnect on each job.
+	MaxIdleConnsPerHost int `env:"PROCESSOR_MAX_IDLE_CONNS_PER_HOST" envDefault:"32"`
+}
+
+// rateSumTolerance absorbs the rounding error of summing four decimal
+// fractions that binary floating point cannot represent exactly.
+const rateSumTolerance = 1e-9
+
+// ScenarioRatesSum reports how much of the [0,1) draw the failure scenarios
+// claim between them. The remainder is the share of requests that reach the
+// processor without a scenario header.
+func (c ProcessorConfig) ScenarioRatesSum() float64 {
+	return c.FailureRate + c.TimeoutRate + c.SlowRate + c.RejectRate
 }
 
 // OTelConfig holds the OpenTelemetry exporter and sampler settings.
@@ -364,6 +393,9 @@ func (c Config) Validate() error {
 		validateRate("MOCK_FAILURE_RATE", c.Processor.FailureRate),
 		validateRate("MOCK_TIMEOUT_RATE", c.Processor.TimeoutRate),
 		validateRate("MOCK_SLOW_RATE", c.Processor.SlowRate),
+		validateRate("MOCK_REJECT_RATE", c.Processor.RejectRate),
+		validatePositive("PROCESSOR_MAX_RESPONSE_BYTES", c.Processor.MaxResponseBytes),
+		validatePositive("PROCESSOR_MAX_IDLE_CONNS_PER_HOST", c.Processor.MaxIdleConnsPerHost),
 
 		validateRate("OTEL_TRACES_SAMPLER_ARG", c.OTel.TracesSamplerArg),
 	)
@@ -408,6 +440,15 @@ func (c Config) Validate() error {
 	}
 	for _, origin := range c.CORS.AllowedOrigins {
 		errs = append(errs, validateCORSOrigin(origin))
+	}
+	// The four scenario rates share one draw over [0,1), so a sum above 1
+	// leaves part of the scale claimed twice and the last scenarios silently
+	// under-represented. Caught here rather than discovered on a dashboard.
+	// The tolerance is what keeps 0.1+0.2+0.3+0.4 — which is 1.0000000000000002
+	// in binary floating point — from being reported as a misconfiguration.
+	if sum := c.Processor.ScenarioRatesSum(); sum > 1+rateSumTolerance {
+		errs = append(errs, fmt.Errorf(
+			"config: MOCK_FAILURE_RATE + MOCK_TIMEOUT_RATE + MOCK_SLOW_RATE + MOCK_REJECT_RATE is %v, which must not exceed 1", sum))
 	}
 
 	errs = append(errs,

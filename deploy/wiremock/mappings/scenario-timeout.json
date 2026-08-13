@@ -1,0 +1,17 @@
+{
+  "name": "scenario: response slower than the worker's client timeout",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/process",
+    "headers": {
+      "X-Mock-Scenario": { "equalTo": "timeout" }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": { "scenario": "timeout", "processed": true },
+    "fixedDelayMilliseconds": 60000
+  }
+}

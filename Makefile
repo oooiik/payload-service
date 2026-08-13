@@ -55,8 +55,16 @@ test: ## unit-тесты
 test-integration: ## integration-тесты на реальных контейнерах (нужен docker)
 	go test ./... -race -tags integration -count=1
 
+# Пока в test/e2e нет ни одного теста, `go test` по этому шаблону завершается
+# ошибкой «matched no packages». Цель ведёт себя как остальные незаполненные
+# (smoke, helm-lint) — сообщает, в какой фазе появится, — и начинает реально
+# запускать тесты сама, как только первый из них будет добавлен.
 test-e2e: ## e2e-тесты через docker compose (появятся в фазе 10)
-	go test ./test/e2e/... -tags e2e -count=1 -timeout 15m
+	@if [ -z "$$(find test/e2e -name '*_test.go' -print -quit 2>/dev/null)" ]; then \
+		echo "test-e2e: появится в фазе 10 (test/e2e, тег e2e)"; \
+	else \
+		go test ./test/e2e/... -tags e2e -count=1 -timeout 15m; \
+	fi
 
 coverage: ## покрытие по internal/
 	go test ./internal/... -coverprofile=coverage.out

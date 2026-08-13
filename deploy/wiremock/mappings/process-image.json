@@ -1,0 +1,22 @@
+{
+  "name": "process image payload",
+  "priority": 5,
+  "request": {
+    "method": "POST",
+    "urlPath": "/process",
+    "bodyPatterns": [
+      { "matchesJsonPath": "$[?(@.type == 'image')]" }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "body": "{\"labels\":[\"{{pickRandom 'cat' 'dog' 'car' 'tree' 'person'}}\",\"{{pickRandom 'indoor' 'outdoor'}}\"],\"width\":{{randomInt lower=320 upper=4096}},\"height\":{{randomInt lower=240 upper=2160}},\"confidence\":0.94}",
+    "transformers": ["response-template"],
+    "delayDistribution": {
+      "type": "lognormal",
+      "median": 600,
+      "sigma": 0.35
+    }
+  }
+}

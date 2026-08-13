@@ -1,0 +1,22 @@
+{
+  "name": "process document payload",
+  "priority": 5,
+  "request": {
+    "method": "POST",
+    "urlPath": "/process",
+    "bodyPatterns": [
+      { "matchesJsonPath": "$[?(@.type == 'document')]" }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "body": "{\"pages\":{{randomInt lower=1 upper=64}},\"extracted_chars\":{{randomInt lower=500 upper=60000}},\"language\":\"ru\"}",
+    "transformers": ["response-template"],
+    "delayDistribution": {
+      "type": "lognormal",
+      "median": 1400,
+      "sigma": 0.28
+    }
+  }
+}

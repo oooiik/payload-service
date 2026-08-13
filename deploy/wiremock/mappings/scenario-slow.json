@@ -1,0 +1,17 @@
+{
+  "name": "scenario: slow but successful response",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/process",
+    "headers": {
+      "X-Mock-Scenario": { "equalTo": "slow" }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": { "scenario": "slow", "processed": true },
+    "fixedDelayMilliseconds": 15000
+  }
+}

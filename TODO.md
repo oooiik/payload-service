@@ -186,19 +186,49 @@
 
 ## Фаза 5. Мок внешнего сервиса (WireMock)
 
-- [ ] `deploy/wiremock/mappings/` — маппинги по разделу 8:
-  - [ ] `process-text.json`, `process-image.json`, `process-document.json`, `process-video.json` — матчинг по `matchesJsonPath` на поле `type`, `delayDistribution` типа `lognormal`, `response-template` transformer
-  - [ ] `scenario-fail.json` (priority 1) — заголовок `X-Mock-Scenario: fail` → 503
-  - [ ] `scenario-timeout.json` (priority 1) — `timeout` → 200 с `fixedDelay: 60000`
-  - [ ] `scenario-slow.json` (priority 1) — `slow` → 200 с `fixedDelay: 15000`
-  - [ ] `scenario-reject.json` (priority 1) — `reject` → 422 (non-retryable)
-- [ ] `internal/processor` — интерфейс `Processor` + HTTP-реализация на `otelhttp`
-- [ ] Таймаут `PROCESSOR_TIMEOUT`, ограничение размера тела ответа, connection pooling
-- [ ] Классификатор ошибок: 5xx / timeout / network / 429 → `ErrRetryable`; 4xx (кроме 429) → `ErrNonRetryable`
-- [ ] Инъекция `X-Mock-Scenario` на основе `MOCK_*_RATE` (при всех rate=0 поведение полностью детерминированное)
-- [ ] Mock-реализация `Processor` для unit-тестов воркера
+- [x] `deploy/wiremock/mappings/` — маппинги по разделу 8:
+  - [x] `process-text.json`, `process-image.json`, `process-document.json`, `process-video.json` — матчинг по `matchesJsonPath` на поле `type`, `delayDistribution` типа `lognormal`, `response-template` transformer
+        (параметры `median`/`sigma` подобраны под диапазоны 8.2 — таблица в `docs/adr/0014-*`)
+  - [x] `scenario-fail.json` (priority 1) — заголовок `X-Mock-Scenario: fail` → 503
+  - [x] `scenario-timeout.json` (priority 1) — `timeout` → 200 с `fixedDelay: 60000`
+  - [x] `scenario-slow.json` (priority 1) — `slow` → 200 с `fixedDelay: 15000`
+  - [x] `scenario-reject.json` (priority 1) — `reject` → 422 (non-retryable)
+- [x] `internal/processor` — HTTP-реализация на `otelhttp`
+      (интерфейс `Processor` объявит потребитель — `internal/worker` в фазе 6, как
+      `JobRepository` в `internal/service`; обоснование — `docs/adr/0014-*`)
+- [x] Таймаут `PROCESSOR_TIMEOUT`, ограничение размера тела ответа, connection pooling
+      (`PROCESSOR_MAX_RESPONSE_BYTES` и `PROCESSOR_MAX_IDLE_CONNS_PER_HOST` — новые переменные)
+- [x] Классификатор ошибок: 5xx / timeout / network / 429 → `ErrRetryable`; 4xx (кроме 429) → `ErrNonRetryable`
+      (плюс невалидный JSON и тело сверх лимита → `ErrNonRetryable`, отмена контекста → `ErrRetryable`)
+- [x] Инъекция `X-Mock-Scenario` на основе `MOCK_*_RATE` (при всех rate=0 поведение полностью детерминированное)
+      (один бросок, кумулятивные интервалы; `MOCK_REJECT_RATE` — новая переменная, дефолт 0)
+- [x] Mock-реализация `Processor` для unit-тестов воркера
+      (`internal/processor/processortest` — отдельный пакет, не линкуется в прод-бинарь)
+- [x] Сервис `wiremock` в `docker-compose.yml` — перенесено из фазы 8: без него
+      критерий фазы нечем проверить
 
 **Готово когда:** `curl -X POST wiremock:8080/process -d '{"type":"image"}'` возвращает ожидаемый JSON с задержкой.
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (14.08.2026). `make lint` → 0 issues, `make test -race` и
+> `make test-integration` зелёные (3 прогона подряд без флейков), покрытие
+> `internal/` — 83.6% (`-coverpkg=./internal/...` с тегом `integration`).
+> `make up` поднимает стек вместе с моком; на нём проверены все четыре типа
+> payload (`text` 0.31 s, `image` 0.44 s, `document` 1.70 s, `video` 4.54 s —
+> внутри диапазонов 8.2) и все четыре сценария: `fail` → 503, `reject` → 422,
+> `slow` → 200 за 15.0 s, `timeout` → 200 за 60.0 s.
+>
+> Находка фазы: **testcontainers копирует каталог в родителя указанного пути**,
+> сохраняя его собственное имя, поэтому `ContainerFilePath` должен быть уже
+> `/home/wiremock/mappings`, а не `/home/wiremock`. При ошибке WireMock
+> стартует без единого стаба и отвечает 404 на всё. Интеграционный тест
+> на реальном контейнере (`wiremock_integration_test.go`) ловит и это, и любую
+> опечатку в JSON — до фазы 10 маппинги иначе никем не проверяются.
+>
+> Три новые переменные сверх раздела 13 (`MOCK_REJECT_RATE`,
+> `PROCESSOR_MAX_RESPONSE_BYTES`, `PROCESSOR_MAX_IDLE_CONNS_PER_HOST`), схема
+> розыгрыша сценариев одним броском, таблица классификации ошибок и отсутствие
+> интерфейса `Processor` в пакете реализации обоснованы в
+> `docs/adr/0014-processor-client-and-mock-scenarios.md`.
 
 ---
 
@@ -249,8 +279,8 @@
 - [ ] `deploy/docker/Dockerfile.api` и `Dockerfile.worker` — multi-stage, `CGO_ENABLED=0`, distroless nonroot, версия через `-ldflags -X`
 - [ ] `.dockerignore`
 - [ ] `deploy/compose/docker-compose.yml` — весь стек: api (2 реплики + nginx), worker (2 реплики), postgres, minio + createbuckets, nats (JetStream), wiremock, otel-collector, jaeger, prometheus, loki, promtail, grafana
-      (postgres, minio + createbuckets и nats уже добавлены в фазе 4 — остаются
-      реплики за nginx, wiremock и стек наблюдаемости)
+      (postgres, minio + createbuckets и nats добавлены в фазе 4, wiremock —
+      в фазе 5; остаются реплики за nginx и стек наблюдаемости)
 - [x] `healthcheck` для всех зависимостей + `depends_on: condition: service_healthy`
       (для postgres / minio / nats — сделано в фазе 4)
 - [x] Отдельный сервис `migrate` — прогон миграций до старта api/worker

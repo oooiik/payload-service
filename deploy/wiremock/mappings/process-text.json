@@ -1,0 +1,22 @@
+{
+  "name": "process text payload",
+  "priority": 5,
+  "request": {
+    "method": "POST",
+    "urlPath": "/process",
+    "bodyPatterns": [
+      { "matchesJsonPath": "$[?(@.type == 'text')]" }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": { "Content-Type": "application/json" },
+    "body": "{\"sentiment\":\"{{pickRandom 'positive' 'neutral' 'negative'}}\",\"tokens\":{{randomInt lower=20 upper=400}},\"language\":\"ru\"}",
+    "transformers": ["response-template"],
+    "delayDistribution": {
+      "type": "lognormal",
+      "median": 87,
+      "sigma": 0.28
+    }
+  }
+}

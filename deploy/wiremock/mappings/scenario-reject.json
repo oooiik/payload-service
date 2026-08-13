@@ -1,0 +1,16 @@
+{
+  "name": "scenario: payload rejected by the processor (non-retryable)",
+  "priority": 1,
+  "request": {
+    "method": "POST",
+    "urlPath": "/process",
+    "headers": {
+      "X-Mock-Scenario": { "equalTo": "reject" }
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": { "Content-Type": "application/json" },
+    "jsonBody": { "error": "unsupported payload" }
+  }
+}
