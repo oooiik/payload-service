@@ -71,6 +71,22 @@ func TestLoadAppliesDocumentedDefaults(t *testing.T) {
 	assert.Equal(t, "worker-durable", cfg.NATS.Consumer)
 	assert.Equal(t, 120*time.Second, cfg.NATS.AckWait)
 	assert.Equal(t, 5, cfg.NATS.MaxDeliver)
+	assert.Equal(t, "payloads", cfg.NATS.SubjectPrefix)
+	assert.Equal(t, 1, cfg.NATS.StreamReplicas)
+	assert.Equal(t, 24*time.Hour, cfg.NATS.StreamMaxAge)
+	assert.Equal(t, 168*time.Hour, cfg.NATS.DLQMaxAge)
+	assert.Equal(t, 2*time.Minute, cfg.NATS.DedupWindow)
+	assert.Equal(t, 256, cfg.NATS.MaxAckPending)
+	assert.Equal(t, 2*time.Second, cfg.NATS.HeartbeatInterval)
+	assert.Equal(t, 10*time.Second, cfg.NATS.ConnectTimeout)
+	assert.Equal(t, 2*time.Second, cfg.NATS.ReconnectWait)
+	assert.Equal(t, []time.Duration{
+		5 * time.Second, 15 * time.Second, 60 * time.Second, 300 * time.Second,
+	}, cfg.NATS.Backoff)
+
+	// A backoff table replaces the configured ack wait on the server, so the
+	// value the rest of the service reasons about is the first entry.
+	assert.Equal(t, 5*time.Second, cfg.NATS.EffectiveAckWait())
 
 	assert.Equal(t, 8, cfg.Worker.Concurrency)
 	assert.Equal(t, 16, cfg.Worker.FetchBatch)
@@ -230,6 +246,73 @@ func TestValidateRejectsSemanticErrors(t *testing.T) {
 		"part size above the s3 maximum": {
 			overrides: map[string]string{"S3_PART_SIZE": "6442450944"},
 			wantMsg:   "S3_PART_SIZE",
+		},
+		"nats url with an http scheme": {
+			overrides: map[string]string{"NATS_URL": "http://nats:4222"},
+			wantMsg:   "NATS_URL",
+		},
+		"nats url without a host": {
+			overrides: map[string]string{"NATS_URL": "nats://"},
+			wantMsg:   "NATS_URL",
+		},
+		"stream name with a dot": {
+			overrides: map[string]string{"NATS_STREAM": "PAY.LOADS"},
+			wantMsg:   "NATS_STREAM",
+		},
+		"consumer name with a wildcard": {
+			overrides: map[string]string{"NATS_CONSUMER": "worker-*"},
+			wantMsg:   "NATS_CONSUMER",
+		},
+		"subject prefix with a wildcard": {
+			overrides: map[string]string{"NATS_SUBJECT_PREFIX": "payloads.>"},
+			wantMsg:   "NATS_SUBJECT_PREFIX",
+		},
+		"both streams named alike": {
+			overrides: map[string]string{"NATS_DLQ_STREAM": "PAYLOADS"},
+			wantMsg:   "NATS_DLQ_STREAM",
+		},
+		"replicas above the jetstream maximum": {
+			overrides: map[string]string{"NATS_STREAM_REPLICAS": "7"},
+			wantMsg:   "NATS_STREAM_REPLICAS",
+		},
+		// JetStream refuses a consumer whose backoff table is not shorter
+		// than max_deliver, so the config has to catch it before the broker.
+		"backoff table as long as max deliver": {
+			overrides: map[string]string{"NATS_BACKOFF": "5s,15s,60s,300s,600s"},
+			wantMsg:   "NATS_BACKOFF",
+		},
+		"backoff entry of zero": {
+			overrides: map[string]string{"NATS_BACKOFF": "5s,0s,60s"},
+			wantMsg:   "NATS_BACKOFF",
+		},
+		"dedup window outliving the stream": {
+			overrides: map[string]string{"NATS_DEDUP_WINDOW": "48h"},
+			wantMsg:   "NATS_DEDUP_WINDOW",
+		},
+		// A heartbeat that cannot fit twice into the effective ack window
+		// loses the delivery to a single missed beat.
+		"heartbeat too close to the effective ack wait": {
+			overrides: map[string]string{"NATS_HEARTBEAT_INTERVAL": "3s"},
+			wantMsg:   "NATS_HEARTBEAT_INTERVAL",
+		},
+		// Without a backoff table the configured ack wait is the real one,
+		// and a 2s heartbeat is fine against it — the failure has to come
+		// from the table, not from NATS_ACK_WAIT.
+		"heartbeat measured against the backoff table, not ack wait": {
+			overrides: map[string]string{
+				"NATS_ACK_WAIT":           "120s",
+				"NATS_BACKOFF":            "1s,15s",
+				"NATS_HEARTBEAT_INTERVAL": "2s",
+			},
+			wantMsg: "NATS_HEARTBEAT_INTERVAL",
+		},
+		"zero max ack pending": {
+			overrides: map[string]string{"NATS_MAX_ACK_PENDING": "0"},
+			wantMsg:   "NATS_MAX_ACK_PENDING",
+		},
+		"zero connect timeout": {
+			overrides: map[string]string{"NATS_CONNECT_TIMEOUT": "0s"},
+			wantMsg:   "NATS_CONNECT_TIMEOUT",
 		},
 	}
 

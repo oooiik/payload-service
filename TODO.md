@@ -84,15 +84,42 @@
 
 ## Фаза 3. Очередь NATS JetStream
 
-- [ ] `internal/queue/nats` — `EnsureStreams()`: создание `PAYLOADS` (WorkQueue, File) и `PAYLOADS_DLQ` по параметрам из раздела 7.1
-- [ ] `Publisher.Publish(ctx, msg)` — субъект `payloads.process.{type}`, заголовок `Nats-Msg-Id = job_id` (дедупликация), инъекция `traceparent` через `propagation.TraceContext`
-- [ ] `Consumer` — pull-подписка, durable, `MaxAckPending`, конкурентная обработка (`WORKER_CONCURRENCY` горутин)
-- [ ] Извлечение trace-контекста из заголовков сообщения на стороне консьюмера
-- [ ] Helper'ы: `Ack`, `NakWithDelay(backoff[attempt])`, `Term`, `InProgress` (heartbeat каждые 30s для долгих задач)
-- [ ] Reconnect-хендлеры с логированием, `MaxReconnects: -1`
-- [ ] Integration-тесты на testcontainers (NATS): publish → consume → ack; проверка redelivery после NAK
+- [x] `internal/queue/nats` — `EnsureStreams()`: создание `PAYLOADS` (WorkQueue, File) и `PAYLOADS_DLQ` по параметрам из раздела 7.1
+      (операция идемпотентна, как `EnsureBucket`; вызывают её оба сервиса на
+      старте — сами вызовы появятся вместе со сборкой зависимостей в
+      `cmd/api/main.go` (фаза 4) и `cmd/worker/main.go` (фаза 6))
+- [x] `Publisher.Publish(ctx, msg)` — субъект `payloads.process.{type}`, заголовок `Nats-Msg-Id = job_id` (дедупликация), инъекция `traceparent` через `propagation.TraceContext`
+      (для retry ключ — `job_id:{attempt}`, см. `docs/adr/0011-*`)
+- [x] `Publisher.PublishDLQ(ctx, msg)` — стрим `PAYLOADS_DLQ`, тело: исходное сообщение + причина + число попыток + `trace_id`
+- [x] `Consumer` — pull-подписка, durable, `MaxAckPending`, конкурентная обработка (`WORKER_CONCURRENCY` горутин)
+      (`Consume()` + семафор; `WORKER_FETCH_BATCH` → `PullMaxMessages`)
+- [x] Извлечение trace-контекста из заголовков сообщения на стороне консьюмера
+- [x] Helper'ы: `Ack`, `NakWithDelay(backoff[attempt])`, `Term`, `InProgress` (heartbeat каждые `NATS_HEARTBEAT_INTERVAL`)
+- [x] Reconnect-хендлеры с логированием, `MaxReconnects: -1`
+- [x] Graceful shutdown консьюмера: `Drain()` → дождаться in-flight → отмена по дедлайну
+- [x] Integration-тесты на testcontainers (NATS): publish → consume → ack; проверка redelivery после NAK
 
 **Готово когда:** тест подтверждает сквозную передачу trace_id через сообщение.
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (13.08.2026). `make lint` → 0 issues, `make test` и
+> `make test-integration` зелёные (3 прогона подряд без флейков), покрытие
+> `internal/` — 78.9%. `TestTraceContextSurvivesTheQueue` подтверждает критерий
+> фазы: `trace_id` и `span_id`, поставленные при публикации, приходят воркеру
+> из заголовков сообщения — трейс между api и worker не рвётся.
+>
+> Ключевая находка фазы, зафиксированная тестом на живом сервере: **при
+> непустом `BackOff` JetStream перезаписывает `ack_wait` первым элементом
+> таблицы**. На значениях раздела 7.1 фактическое ack-окно — 5s, а не 120s.
+> Отсюда `NATS_HEARTBEAT_INTERVAL=2s` (было 30s), валидация heartbeat против
+> `EffectiveAckWait()` и требование к фазе 6: **heartbeat запускать на каждой
+> задаче, а не только на видео**.
+>
+> Новые переменные окружения сверх раздела 13 (`NATS_SUBJECT_PREFIX`,
+> `NATS_STREAM_REPLICAS`, `NATS_STREAM_MAX_AGE`, `NATS_DLQ_MAX_AGE`,
+> `NATS_DEDUP_WINDOW`, `NATS_MAX_ACK_PENDING`, `NATS_BACKOFF`,
+> `NATS_HEARTBEAT_INTERVAL`, `NATS_CONNECT_TIMEOUT`, `NATS_RECONNECT_WAIT`)
+> и схема ключа дедупликации обоснованы в
+> `docs/adr/0011-nats-parameters-and-dedup-key.md`.
 
 ---
 
@@ -145,7 +172,8 @@
   2. загрузить задачу из БД; **если статус уже `succeeded` — Ack и выход** (идемпотентность при at-least-once)
   3. `MarkProcessing`, `attempts++`, записать `job_event`
   4. получить presigned URL (для файловых payload)
-  5. вызвать `Processor.Process` с heartbeat `InProgress()` каждые 30s
+  5. вызвать `Processor.Process` с heartbeat `Delivery.Heartbeat()` — **на каждой
+     задаче**, не только на видео: фактическое ack-окно 5s, см. `docs/adr/0011-*`
   6. успех → `MarkSucceeded` + result в JSONB → Ack
 - [ ] Ветка ошибок:
   - [ ] `ErrRetryable` и `attempt < max_deliver` → `MarkQueued` + `NakWithDelay(backoff[attempt])`

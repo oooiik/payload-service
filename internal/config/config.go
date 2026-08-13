@@ -131,6 +131,9 @@ func (c S3Config) PresignEndpoint() string {
 }
 
 // NATSConfig holds the JetStream connection, stream and consumer settings.
+// The fields beyond SYSTEM_DESIGN.md section 13 carry the stream and consumer
+// parameters of section 7.1, which the design fixes as numbers in prose; the
+// reasoning behind exposing them is in docs/adr/0011.
 type NATSConfig struct {
 	URL        string        `env:"NATS_URL,required,notEmpty"`
 	Stream     string        `env:"NATS_STREAM" envDefault:"PAYLOADS"`
@@ -138,7 +141,62 @@ type NATSConfig struct {
 	Consumer   string        `env:"NATS_CONSUMER" envDefault:"worker-durable"`
 	AckWait    time.Duration `env:"NATS_ACK_WAIT" envDefault:"120s"`
 	MaxDeliver int           `env:"NATS_MAX_DELIVER" envDefault:"5"`
+
+	// SubjectPrefix roots both subject spaces: "<prefix>.process.<type>" for
+	// work and "<prefix>.dlq" for what could not be processed. It travels
+	// with the stream names so that two installations sharing one NATS
+	// cluster stay isolated in the subject space as well.
+	SubjectPrefix string `env:"NATS_SUBJECT_PREFIX" envDefault:"payloads"`
+
+	// StreamReplicas is 1 in Compose and 3 in Kubernetes (section 7.1) — the
+	// one stream parameter that genuinely differs between environments.
+	StreamReplicas int `env:"NATS_STREAM_REPLICAS" envDefault:"1"`
+
+	StreamMaxAge time.Duration `env:"NATS_STREAM_MAX_AGE" envDefault:"24h"`
+	DLQMaxAge    time.Duration `env:"NATS_DLQ_MAX_AGE" envDefault:"168h"`
+
+	// DedupWindow is how long JetStream remembers a Nats-Msg-Id and silently
+	// drops a repeat of it.
+	DedupWindow time.Duration `env:"NATS_DEDUP_WINDOW" envDefault:"2m"`
+
+	// MaxAckPending bounds how many messages the durable consumer may have
+	// in flight across all worker replicas.
+	MaxAckPending int `env:"NATS_MAX_ACK_PENDING" envDefault:"256"`
+
+	// Backoff is the redelivery delay per attempt. It must be shorter than
+	// MaxDeliver: JetStream rejects a consumer whose backoff table leaves no
+	// room for a final attempt, and the last entry repeats for the attempts
+	// beyond the table.
+	Backoff []time.Duration `env:"NATS_BACKOFF" envSeparator:"," envDefault:"5s,15s,60s,300s"`
+
+	// HeartbeatInterval is how often a worker processing a job calls
+	// InProgress to keep its delivery alive. It has to stay well below
+	// EffectiveAckWait, or JetStream redelivers a message still being worked
+	// on — which with a backoff table means below the first backoff entry,
+	// not below AckWait.
+	HeartbeatInterval time.Duration `env:"NATS_HEARTBEAT_INTERVAL" envDefault:"2s"`
+
+	ConnectTimeout time.Duration `env:"NATS_CONNECT_TIMEOUT" envDefault:"10s"`
+	ReconnectWait  time.Duration `env:"NATS_RECONNECT_WAIT" envDefault:"2s"`
 }
+
+// EffectiveAckWait reports the redelivery timeout the broker will actually
+// apply to the durable consumer.
+//
+// JetStream overrides a consumer's ack_wait with the first entry of its
+// backoff table, so the configured NATS_ACK_WAIT only takes effect when
+// NATS_BACKOFF is empty. Everything that has to outlast the ack window — the
+// heartbeat above all — must be measured against this value rather than
+// against AckWait. See docs/adr/0011.
+func (c NATSConfig) EffectiveAckWait() time.Duration {
+	if len(c.Backoff) > 0 {
+		return c.Backoff[0]
+	}
+	return c.AckWait
+}
+
+// Maximum sane JetStream replica count (the server's own hard limit).
+const maxNATSStreamReplicas = 5
 
 // WorkerConfig holds the consumer's concurrency settings and probe listener.
 // HTTPPort serves only /healthz, /readyz and /metrics (SYSTEM_DESIGN 9.6).
@@ -222,8 +280,19 @@ func (c Config) Validate() error {
 		validatePositiveDuration("S3_PRESIGN_TTL", c.S3.PresignTTL),
 		validateRange("S3_PART_SIZE", c.S3.PartSize, minS3PartSize, maxS3PartSize),
 
+		validateNATSURL("NATS_URL", c.NATS.URL),
+		validateNATSName("NATS_SUBJECT_PREFIX", c.NATS.SubjectPrefix),
 		validatePositiveDuration("NATS_ACK_WAIT", c.NATS.AckWait),
 		validatePositive("NATS_MAX_DELIVER", c.NATS.MaxDeliver),
+		validateRange("NATS_STREAM_REPLICAS", c.NATS.StreamReplicas, 1, maxNATSStreamReplicas),
+		validatePositiveDuration("NATS_STREAM_MAX_AGE", c.NATS.StreamMaxAge),
+		validatePositiveDuration("NATS_DLQ_MAX_AGE", c.NATS.DLQMaxAge),
+		validatePositiveDuration("NATS_DEDUP_WINDOW", c.NATS.DedupWindow),
+		validatePositive("NATS_MAX_ACK_PENDING", c.NATS.MaxAckPending),
+		validatePositiveDuration("NATS_HEARTBEAT_INTERVAL", c.NATS.HeartbeatInterval),
+		validatePositiveDuration("NATS_CONNECT_TIMEOUT", c.NATS.ConnectTimeout),
+		validatePositiveDuration("NATS_RECONNECT_WAIT", c.NATS.ReconnectWait),
+		validateBackoff("NATS_BACKOFF", c.NATS.Backoff, c.NATS.MaxDeliver),
 
 		validatePositive("WORKER_CONCURRENCY", c.Worker.Concurrency),
 		validatePositive("WORKER_FETCH_BATCH", c.Worker.FetchBatch),
@@ -255,6 +324,31 @@ func (c Config) Validate() error {
 	if c.Limits.MaxTextBytes > c.Limits.MaxUploadBytes {
 		errs = append(errs, fmt.Errorf("config: MAX_TEXT_BYTES %d must not exceed MAX_UPLOAD_BYTES %d",
 			c.Limits.MaxTextBytes, c.Limits.MaxUploadBytes))
+	}
+
+	errs = append(errs,
+		validateNATSName("NATS_STREAM", c.NATS.Stream),
+		validateNATSName("NATS_DLQ_STREAM", c.NATS.DLQStream),
+		validateNATSName("NATS_CONSUMER", c.NATS.Consumer),
+	)
+	if c.NATS.Stream == c.NATS.DLQStream {
+		errs = append(errs, fmt.Errorf("config: NATS_STREAM and NATS_DLQ_STREAM must differ, both are %q", c.NATS.Stream))
+	}
+	// A duplicate window longer than the retention would have JetStream keep
+	// message ids for messages the stream no longer holds.
+	if c.NATS.DedupWindow > c.NATS.StreamMaxAge {
+		errs = append(errs, fmt.Errorf("config: NATS_DEDUP_WINDOW %s must not exceed NATS_STREAM_MAX_AGE %s",
+			c.NATS.DedupWindow, c.NATS.StreamMaxAge))
+	}
+	// The heartbeat only helps while it lands inside the ack window, and it
+	// needs room for a missed beat: a single lost InProgress must not cost
+	// the delivery. Measured against the effective ack wait, since a backoff
+	// table silently replaces the configured one.
+	if ackWait := c.NATS.EffectiveAckWait(); c.NATS.HeartbeatInterval*2 >= ackWait {
+		errs = append(errs, fmt.Errorf(
+			"config: NATS_HEARTBEAT_INTERVAL %s must be less than half the effective ack wait %s "+
+				"(jetstream replaces NATS_ACK_WAIT with the first NATS_BACKOFF entry)",
+			c.NATS.HeartbeatInterval, ackWait))
 	}
 
 	return errors.Join(errs...)
@@ -318,6 +412,61 @@ func validateHostPort(name, raw string, optional bool) error {
 	}
 	if host == "" {
 		return fmt.Errorf("config: %s %q must contain a host", name, raw)
+	}
+	return nil
+}
+
+// validateNATSURL accepts the comma-separated cluster form the NATS client
+// understands ("nats://a:4222,nats://b:4222") and rejects the schemes it does
+// not, which is otherwise only discovered on the first connect attempt.
+func validateNATSURL(name, raw string) error {
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			return fmt.Errorf("config: %s %q must not contain empty entries", name, raw)
+		}
+		u, err := url.Parse(item)
+		if err != nil {
+			return fmt.Errorf("config: %s %q is not a valid URL: %w", name, item, err)
+		}
+		if u.Scheme != "nats" && u.Scheme != "tls" && u.Scheme != "ws" && u.Scheme != "wss" {
+			return fmt.Errorf("config: %s %q must use the nats, tls, ws or wss scheme", name, item)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("config: %s %q must contain a host", name, item)
+		}
+	}
+	return nil
+}
+
+// validateNATSName enforces what JetStream accepts as a stream or consumer
+// name: no dots, spaces, wildcards or path separators.
+func validateNATSName(name, value string) error {
+	if value == "" {
+		return fmt.Errorf("config: %s must not be empty", name)
+	}
+	if strings.ContainsAny(value, ".*> /\\\t\n") {
+		return fmt.Errorf("config: %s %q must not contain dots, wildcards, spaces or slashes", name, value)
+	}
+	return nil
+}
+
+// validateBackoff checks the redelivery table against the delivery limit:
+// JetStream refuses a consumer whose backoff table is not shorter than
+// max_deliver, since the table would then cover every attempt and leave the
+// last delivery without one.
+func validateBackoff(name string, table []time.Duration, maxDeliver int) error {
+	if len(table) == 0 {
+		return fmt.Errorf("config: %s must contain at least one delay", name)
+	}
+	for i, d := range table {
+		if d <= 0 {
+			return fmt.Errorf("config: %s entry %d (%s) must be greater than zero", name, i+1, d)
+		}
+	}
+	if len(table) >= maxDeliver {
+		return fmt.Errorf("config: %s has %d entries, which must stay below NATS_MAX_DELIVER %d",
+			name, len(table), maxDeliver)
 	}
 	return nil
 }
