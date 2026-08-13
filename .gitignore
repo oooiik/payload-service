@@ -1,0 +1,24 @@
+# Local env files hold real secrets/config; only the template is tracked.
+.env
+.env.*
+!.env.example
+
+# Go build & test output.
+# tmp/ is air's (.air.*.toml) live-reload build dir, containing tmp/api and tmp/worker.
+# /bin/ is the conventional local `go build -o` output dir (make build).
+# *.test is the binary `go test -c` produces.
+/tmp/
+/bin/
+/out/
+*.test
+coverage.out
+
+# JetBrains IDE project files (.idea/ is the IDE in use here).
+.idea/
+
+# OS junk.
+.DS_Store
+Thumbs.db
+
+# AI orchestrator scratch workspace, not part of the shipped project.
+.orch/

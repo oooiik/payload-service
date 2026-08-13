@@ -1,0 +1,14 @@
+.git
+.gitignore
+.env
+.env.example
+.idea
+.orch
+tmp/
+bin/
+dist/
+out/
+docs/
+*.md
+*.log
+coverage.out

@@ -1,0 +1,227 @@
+package config_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/oooiik/payload-service/internal/config"
+)
+
+// requiredEnv lists the variables that have no default and therefore must be
+// present for Load to succeed.
+func requiredEnv() map[string]string {
+	return map[string]string{
+		"POSTGRES_DSN":       "postgres://app:app@postgres:5432/payloads?sslmode=disable",
+		"S3_ENDPOINT":        "minio:9000",
+		"S3_ACCESS_KEY":      "minioadmin",
+		"S3_SECRET_KEY":      "minioadmin",
+		"S3_BUCKET":          "payloads",
+		"NATS_URL":           "nats://nats:4222",
+		"PROCESSOR_BASE_URL": "http://wiremock:8080",
+	}
+}
+
+// setEnv applies the required variables plus the given overrides.
+func setEnv(t *testing.T, overrides map[string]string) {
+	t.Helper()
+	for k, v := range requiredEnv() {
+		t.Setenv(k, v)
+	}
+	for k, v := range overrides {
+		t.Setenv(k, v)
+	}
+}
+
+func TestLoadAppliesDocumentedDefaults(t *testing.T) {
+	setEnv(t, nil)
+
+	cfg, err := config.Load()
+	require.NoError(t, err)
+
+	assert.Equal(t, config.EnvDev, cfg.App.Env)
+	assert.Equal(t, "info", cfg.App.LogLevel)
+	assert.Equal(t, "payload-api", cfg.App.ServiceName)
+
+	assert.Equal(t, 8080, cfg.HTTP.Port)
+	assert.Equal(t, ":8080", cfg.HTTP.Addr())
+	assert.Equal(t, 30*time.Second, cfg.HTTP.ReadTimeout)
+	assert.Equal(t, 30*time.Second, cfg.HTTP.WriteTimeout)
+	assert.Equal(t, 30*time.Second, cfg.HTTP.ShutdownTimeout)
+
+	assert.Equal(t, int64(536870912), cfg.Limits.MaxUploadBytes)
+	assert.Equal(t, int64(1048576), cfg.Limits.MaxTextBytes)
+	assert.Equal(t, []string{"image/jpeg", "image/png", "image/webp", "image/gif"}, cfg.Limits.AllowedMIMEImage)
+
+	assert.Equal(t, 25, cfg.Postgres.MaxOpenConns)
+	assert.Equal(t, 5, cfg.Postgres.MaxIdleConns)
+	assert.Equal(t, 30*time.Minute, cfg.Postgres.ConnMaxLifetime)
+
+	assert.False(t, cfg.S3.UseSSL)
+	assert.Equal(t, 15*time.Minute, cfg.S3.PresignTTL)
+
+	assert.Equal(t, "PAYLOADS", cfg.NATS.Stream)
+	assert.Equal(t, "PAYLOADS_DLQ", cfg.NATS.DLQStream)
+	assert.Equal(t, "worker-durable", cfg.NATS.Consumer)
+	assert.Equal(t, 120*time.Second, cfg.NATS.AckWait)
+	assert.Equal(t, 5, cfg.NATS.MaxDeliver)
+
+	assert.Equal(t, 8, cfg.Worker.Concurrency)
+	assert.Equal(t, 16, cfg.Worker.FetchBatch)
+	assert.Equal(t, ":8081", cfg.Worker.Addr())
+
+	assert.Equal(t, 30*time.Second, cfg.Processor.Timeout)
+	assert.InDelta(t, 0.10, cfg.Processor.FailureRate, 1e-9)
+
+	assert.Equal(t, "parentbased_traceidratio", cfg.OTel.TracesSampler)
+	assert.InDelta(t, 1.0, cfg.OTel.TracesSamplerArg, 1e-9)
+}
+
+func TestLoadReadsOverrides(t *testing.T) {
+	setEnv(t, map[string]string{
+		"APP_ENV":            "prod",
+		"LOG_LEVEL":          "debug",
+		"SERVICE_NAME":       "payload-worker",
+		"HTTP_PORT":          "9090",
+		"SHUTDOWN_TIMEOUT":   "45s",
+		"ALLOWED_MIME_IMAGE": "image/png",
+		"MOCK_FAILURE_RATE":  "0",
+		"WORKER_CONCURRENCY": "32",
+		"TRUSTED_PROXIES":    "10.0.0.0/8,192.168.0.0/16",
+	})
+
+	cfg, err := config.Load()
+	require.NoError(t, err)
+
+	assert.Equal(t, config.EnvProd, cfg.App.Env)
+	assert.Equal(t, "debug", cfg.App.LogLevel)
+	assert.Equal(t, "payload-worker", cfg.App.ServiceName)
+	assert.Equal(t, ":9090", cfg.HTTP.Addr())
+	assert.Equal(t, 45*time.Second, cfg.HTTP.ShutdownTimeout)
+	assert.Equal(t, []string{"image/png"}, cfg.Limits.AllowedMIMEImage)
+	assert.Zero(t, cfg.Processor.FailureRate)
+	assert.Equal(t, 32, cfg.Worker.Concurrency)
+	assert.Equal(t, []string{"10.0.0.0/8", "192.168.0.0/16"}, cfg.HTTP.TrustedProxies)
+}
+
+func TestLoadFailsOnMissingRequired(t *testing.T) {
+	for name := range requiredEnv() {
+		t.Run(name, func(t *testing.T) {
+			setEnv(t, map[string]string{name: ""})
+
+			_, err := config.Load()
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), name)
+		})
+	}
+}
+
+func TestLoadFailsOnMalformedValues(t *testing.T) {
+	cases := map[string]map[string]string{
+		"non-numeric port":     {"HTTP_PORT": "not-a-number"},
+		"non-duration timeout": {"SHUTDOWN_TIMEOUT": "30 seconds"},
+		"non-numeric rate":     {"MOCK_FAILURE_RATE": "high"},
+		"non-boolean ssl flag": {"S3_USE_SSL": "yes-please"},
+	}
+
+	for name, overrides := range cases {
+		t.Run(name, func(t *testing.T) {
+			setEnv(t, overrides)
+
+			_, err := config.Load()
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "config: parse environment")
+		})
+	}
+}
+
+func TestValidateRejectsSemanticErrors(t *testing.T) {
+	cases := map[string]struct {
+		overrides map[string]string
+		wantMsg   string
+	}{
+		"unknown app env": {
+			overrides: map[string]string{"APP_ENV": "staging"},
+			wantMsg:   "APP_ENV",
+		},
+		"unknown log level": {
+			overrides: map[string]string{"LOG_LEVEL": "verbose"},
+			wantMsg:   "LOG_LEVEL",
+		},
+		"port out of range": {
+			overrides: map[string]string{"HTTP_PORT": "70000"},
+			wantMsg:   "HTTP_PORT",
+		},
+		"worker port out of range": {
+			overrides: map[string]string{"WORKER_HTTP_PORT": "0"},
+			wantMsg:   "WORKER_HTTP_PORT",
+		},
+		"zero shutdown timeout": {
+			overrides: map[string]string{"SHUTDOWN_TIMEOUT": "0s"},
+			wantMsg:   "SHUTDOWN_TIMEOUT",
+		},
+		"negative upload limit": {
+			overrides: map[string]string{"MAX_UPLOAD_BYTES": "-1"},
+			wantMsg:   "MAX_UPLOAD_BYTES",
+		},
+		"text limit above upload limit": {
+			overrides: map[string]string{"MAX_TEXT_BYTES": "1073741824"},
+			wantMsg:   "MAX_TEXT_BYTES",
+		},
+		"empty mime whitelist": {
+			overrides: map[string]string{"ALLOWED_MIME_VIDEO": " "},
+			wantMsg:   "ALLOWED_MIME_VIDEO",
+		},
+		"burst below rps": {
+			overrides: map[string]string{"RATE_LIMIT_RPS": "50"},
+			wantMsg:   "RATE_LIMIT_BURST",
+		},
+		"idle conns above open conns": {
+			overrides: map[string]string{"DB_MAX_IDLE_CONNS": "100"},
+			wantMsg:   "DB_MAX_IDLE_CONNS",
+		},
+		"rate above one": {
+			overrides: map[string]string{"MOCK_SLOW_RATE": "1.5"},
+			wantMsg:   "MOCK_SLOW_RATE",
+		},
+		"processor url without scheme": {
+			overrides: map[string]string{"PROCESSOR_BASE_URL": "wiremock:8080"},
+			wantMsg:   "PROCESSOR_BASE_URL",
+		},
+		"zero max deliver": {
+			overrides: map[string]string{"NATS_MAX_DELIVER": "0"},
+			wantMsg:   "NATS_MAX_DELIVER",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			setEnv(t, tc.overrides)
+
+			_, err := config.Load()
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantMsg)
+		})
+	}
+}
+
+// Validate reports every problem at once, so one restart diagnoses them all.
+func TestValidateReportsAllProblemsAtOnce(t *testing.T) {
+	setEnv(t, map[string]string{
+		"APP_ENV":   "staging",
+		"LOG_LEVEL": "verbose",
+		"HTTP_PORT": "70000",
+	})
+
+	_, err := config.Load()
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "APP_ENV")
+	assert.Contains(t, err.Error(), "LOG_LEVEL")
+	assert.Contains(t, err.Error(), "HTTP_PORT")
+}

@@ -1,0 +1,56 @@
+# golangci-lint v2 configuration.
+# Запускается через docker: `make lint` (образ и версия — в .env).
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - bodyclose      # незакрытый response.Body — утечка соединений
+    - contextcheck   # передача context.Context по цепочке вызовов
+    - errcheck       # необработанные ошибки
+    - gosec          # типовые проблемы безопасности
+    - govet
+    - ineffassign
+    - revive         # стилевые правила и обязательные комментарии к экспортируемому
+    - staticcheck
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+    govet:
+      enable:
+        - shadow
+    revive:
+      rules:
+        - name: exported
+        - name: package-comments
+        - name: context-as-argument
+        - name: error-strings
+        - name: error-return
+        - name: errorf
+        - name: indent-error-flow
+        - name: unused-parameter
+        - name: var-naming
+
+  exclusions:
+    generated: lax
+    rules:
+      # В тестах допустимы захардкоженные учётные данные фикстур и незакрытые
+      # тела ответов httptest.
+      - path: _test\.go
+        linters:
+          - gosec
+          - bodyclose
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/oooiik/payload-service

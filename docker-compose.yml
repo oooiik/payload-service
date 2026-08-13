@@ -1,0 +1,119 @@
+# Go-кэши (модули и build cache) шарятся между api, worker и линтером, чтобы
+# пересборка одного сервиса прогревала остальные. Механика volume-vs-bind
+# описана в комментарии внизу файла.
+x-go-cache-mod: &go-cache-mod
+  type: ${GO_CACHE_MOUNT_TYPE:-volume}
+  source: ${GOMODCACHE_HOST:-gomodcache}
+  target: /home/dev/go/pkg/mod
+  bind:
+    create_host_path: false
+
+x-go-cache-build: &go-cache-build
+  type: ${GO_CACHE_MOUNT_TYPE:-volume}
+  source: ${GOCACHE_HOST:-gocache}
+  target: /home/dev/.cache/go-build
+  bind:
+    create_host_path: false
+
+x-dev-service: &dev-service
+  build:
+    context: .
+    target: dev
+    args:
+      GO_VERSION: ${GO_VERSION}
+  env_file:
+    - .env
+  user: "${UID:-1000}:${GID:-1000}"
+
+services:
+  api:
+    <<: *dev-service
+    environment:
+      SERVICE_NAME: payload-api
+      OTEL_SERVICE_NAME: payload-api
+    command: ["air", "-c", ".air.api.toml"]
+    ports:
+      - "${HOST_API_PORT:-8080}:${HTTP_PORT:-8080}"
+    volumes:
+      - .:/app
+      - *go-cache-mod
+      - *go-cache-build
+
+  worker:
+    <<: *dev-service
+    environment:
+      SERVICE_NAME: payload-worker
+      OTEL_SERVICE_NAME: payload-worker
+    command: ["air", "-c", ".air.worker.toml"]
+    ports:
+      - "${HOST_WORKER_PORT:-8081}:${WORKER_HTTP_PORT:-8081}"
+    volumes:
+      - .:/app
+      - *go-cache-mod
+      - *go-cache-build
+
+  # Прогон unit-тестов в самодостаточном образе (без хостовых монтирований).
+  test:
+    build:
+      context: .
+      target: test
+      args:
+        GO_VERSION: ${GO_VERSION}
+    env_file:
+      - .env
+    profiles:
+      - test
+
+  # --- Инструменты (профиль tools: не поднимаются в `up`) ---
+
+  # `make lint`. Переиспользует те же Go-кэши, что и dev-сервисы, поэтому
+  # линтер не перекачивает модули на каждый запуск.
+  lint:
+    profiles:
+      - tools
+    image: golangci/golangci-lint:${GOLANGCI_VERSION:-v2.12.2-alpine}
+    working_dir: /app
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      HOME: /tmp
+      GOMODCACHE: /home/dev/go/pkg/mod
+      GOCACHE: /home/dev/.cache/go-build
+      GOLANGCI_LINT_CACHE: /tmp/golangci-lint
+      GOFLAGS: -buildvcs=false
+    volumes:
+      - .:/app
+      - *go-cache-mod
+      - *go-cache-build
+    command: ["golangci-lint", "run"]
+
+  # `make migrate-up` / `make migrate-down`. ENTRYPOINT образа — сам migrate,
+  # аргументы передаёт Makefile.
+  migrate:
+    profiles:
+      - tools
+    image: migrate/migrate:${MIGRATE_VERSION:-v4.19.1}
+    volumes:
+      - ./migrations:/migrations
+
+networks:
+  default:
+    external: false
+    driver: bridge
+
+# `type` is long-syntax and pinned per-mount, so it can't auto-detect
+# volume-vs-bind from the source string the way short syntax does — that's
+# why GO_CACHE_MOUNT_TYPE exists. Unset/blank -> "volume", source falls back
+# to the bare names below, which Compose matches against the declared
+# top-level volumes -- so `docker compose config`/`up`/`run` all parse and
+# run with zero setup. `make dev`/`make lint` export GO_CACHE_MOUNT_TYPE=bind
+# alongside real host paths for GOMODCACHE_HOST/GOCACHE_HOST (see Makefile),
+# switching to a host bind mount so the IDE and the container share one cache.
+# `bind.create_host_path: false` is what closes the hole: with a real host path
+# configured, a missing directory now fails `up`/`run` with a clear compose
+# error instead of Docker auto-creating it as root:root (the key is a no-op
+# while type resolves to "volume"). If you set GOMODCACHE_HOST/GOCACHE_HOST by
+# hand instead of via make, set GO_CACHE_MOUNT_TYPE=bind too and create the
+# directories yourself first.
+volumes:
+  gomodcache:
+  gocache:
