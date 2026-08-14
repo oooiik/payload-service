@@ -1,0 +1,218 @@
+# Prod-контур стенда: overlay поверх docker-compose.yml, поднимается
+# `make up-prod` (docs/adr/0018, docs/adr/0020).
+#
+# Инфраструктура (postgres, minio, nats, wiremock, migrate-up) берётся из
+# базового файла без изменений — здесь то, чем prod-контур отличается от dev:
+#
+#   - api и worker собираются из финальных стадий образа (distroless nonroot),
+#     без air, без bind-mount исходников и Go-кэшей;
+#   - у каждого по две реплики, портов на хост нет;
+#   - единственный вход — nginx: :8080 → api, :8081 → служебный порт воркера;
+#   - здесь же живёт весь стек наблюдаемости, поэтому трейсы и логи смотрят
+#     именно на этом контуре (docs/adr/0020).
+#
+# Тег !reset обнуляет ключ dev-сервиса вместо слияния с ним: списки ports и
+# volumes при обычном merge только дополняются, и реплики упирались бы в
+# занятый порт хоста, а distroless-контейнер получал бы ненужный /app.
+
+x-prod-app: &prod-app
+  command: !reset null
+  # dev-образ работает под uid хоста, чтобы bind-mount оставался
+  # host-owned; в distroless-образе пользователь свой — nonroot (65532).
+  user: !reset null
+  volumes: !reset []
+  ports: !reset []
+  restart: unless-stopped
+  environment:
+    APP_ENV: prod
+    # За балансировщиком remote_addr — это nginx, поэтому клиентский IP
+    # приходит в X-Forwarded-For. Без доверия к подсетям docker-сетей api
+    # считал бы весь трафик одним клиентом и делил бы на всех один бакет
+    # rate limit.
+    TRUSTED_PROXIES: ${TRUSTED_PROXIES_PROD:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}
+    # Коллектор поднимается этим же файлом, поэтому адрес задаётся здесь
+    # честным override'ом, а не переменной-целью Makefile: в dev-контуре
+    # значение остаётся пустым и экспортёр молчит.
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+
+# Оба сервиса ждут коллектор: не потому, что без него не стартуют (экспортёр
+# переподключается сам), а чтобы первые спаны запуска не терялись.
+x-otel-depends: &otel-depends
+  otel-collector:
+    condition: service_started
+
+services:
+  api:
+    <<: *prod-app
+    build:
+      target: prod-api
+      args:
+        VERSION: ${VERSION:-dev}
+    depends_on: *otel-depends
+    deploy:
+      replicas: ${API_REPLICAS:-2}
+    # SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT должны укладываться в это окно, иначе
+    # Docker убивает api до конца graceful shutdown (в dev-контуре его
+    # доигрывал air, здесь процесс сам себе хозяин).
+    stop_grace_period: 60s
+
+  worker:
+    <<: *prod-app
+    build:
+      target: prod-worker
+      args:
+        VERSION: ${VERSION:-dev}
+    depends_on: *otel-depends
+    deploy:
+      replicas: ${WORKER_REPLICAS:-2}
+
+  # Единственный контейнер, публикующий порты на хост. Конфиг целиком в
+  # deploy/nginx/nginx.conf и монтируется read-only.
+  nginx:
+    image: nginx:${NGINX_VERSION:-1.29-alpine}
+    depends_on:
+      api:
+        condition: service_started
+      worker:
+        condition: service_started
+    restart: unless-stopped
+    ports:
+      - "${HOST_API_PORT:-8080}:80"
+      - "${HOST_WORKER_PORT:-8081}:8081"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      # Свой эндпоинт, а не /healthz: тот проксируется в api и показывал бы
+      # состояние апстрима, а не балансировщика.
+      test: ["CMD", "wget", "-q", "-O-", "http://localhost/nginx-healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # --- Наблюдаемость ---
+  #
+  # Живёт в prod-контуре целиком: телеметрию смотрят на том стенде, который
+  # ближе к бою, а `make up` остаётся лёгким (docs/adr/0020). Профиля больше
+  # нет — сам файл решает, что поднимается.
+
+  # Единственная точка приёма трейсов от api и worker. Метрики через него не
+  # идут: Prometheus забирает их прямо с /metrics сервисов (docs/adr/0016).
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:${OTEL_COLLECTOR_VERSION:-0.144.0}
+    command: ["--config=/etc/otelcol/config.yaml"]
+    depends_on:
+      jaeger:
+        condition: service_started
+    restart: unless-stopped
+    ports:
+      - "${HOST_OTEL_COLLECTOR_GRPC_PORT:-4317}:4317"
+      - "${HOST_OTEL_COLLECTOR_HTTP_PORT:-4318}:4318"
+    volumes:
+      - ./deploy/observability/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+
+  # Jaeger v2 принимает OTLP сам — отдельного jaeger-экспортёра в коллекторе
+  # больше нет. Хранилище in-memory: стенд, а не архив.
+  jaeger:
+    image: jaegertracing/jaeger:${JAEGER_VERSION:-2.14.0}
+    restart: unless-stopped
+    ports:
+      - "${HOST_JAEGER_PORT:-16686}:16686"
+
+  # Цели api и worker обнаруживаются по DNS: за каждым именем здесь стоят две
+  # реплики (deploy/observability/prometheus.yml).
+  prometheus:
+    image: prom/prometheus:${PROMETHEUS_VERSION:-v3.9.0}
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=24h"
+      - "--web.enable-lifecycle"
+    restart: unless-stopped
+    ports:
+      - "${HOST_PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+
+  # Свежий named volume принадлежит root, а Loki работает под uid 10001 и
+  # падает на "mkdir /loki/chunks: permission denied". Одноразовый шаг с
+  # правами — та же роль, что у createbuckets для MinIO.
+  loki-init:
+    image: busybox:${BUSYBOX_VERSION:-1.37}
+    user: root
+    command:
+      - "sh"
+      - "-c"
+      - "mkdir -p /loki/chunks /loki/rules /loki/compactor /loki/wal && chown -R 10001:10001 /loki"
+    volumes:
+      - lokidata:/loki
+
+  loki:
+    image: grafana/loki:${LOKI_VERSION:-3.6.0}
+    command: ["-config.file=/etc/loki/config.yaml"]
+    depends_on:
+      loki-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    ports:
+      - "${HOST_LOKI_PORT:-3100}:3100"
+    volumes:
+      - ./deploy/observability/loki-config.yaml:/etc/loki/config.yaml:ro
+      - lokidata:/loki
+
+  # Grafana Alloy вместо Promtail: тот достиг end-of-life 2 марта 2026.
+  # docker.sock смонтирован read-only — иначе discovery.docker не увидит ни
+  # контейнеров, ни их логов. Это устройство стенда; в k8s ту же роль играет
+  # DaemonSet, читающий файловые логи ноды.
+  alloy:
+    image: grafana/alloy:${ALLOY_VERSION:-v1.13.1}
+    environment:
+      # Конфиг оставляет только контейнеры этого проекта — сокет показывает
+      # ему все, что есть на машине.
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-payload-service}
+    command:
+      - "run"
+      - "--server.http.listen-addr=0.0.0.0:12345"
+      - "--storage.path=/var/lib/alloy/data"
+      - "/etc/alloy/config.alloy"
+    depends_on:
+      loki:
+        condition: service_started
+    restart: unless-stopped
+    ports:
+      - "${HOST_ALLOY_PORT:-12345}:12345"
+    volumes:
+      - ./deploy/observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloydata:/var/lib/alloy/data
+
+  grafana:
+    image: grafana/grafana:${GRAFANA_VERSION:-12.4.0}
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      # Стенд для проверки, а не публичная установка: логин лишним шагом
+      # стоит между проверяющим и дашбордом.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: light
+    depends_on:
+      prometheus:
+        condition: service_started
+      loki:
+        condition: service_started
+      jaeger:
+        condition: service_started
+    restart: unless-stopped
+    ports:
+      - "${HOST_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+
+volumes:
+  promdata:
+  lokidata:
+  alloydata:
+  grafanadata:

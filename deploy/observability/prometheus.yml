@@ -1,6 +1,9 @@
-# Prometheus для локального стенда. Цели заданы статически: в Compose состав
-# сервисов известен заранее, а в k8s ту же роль выполняет ServiceMonitor
+# Prometheus для локального стенда. В k8s ту же роль выполняет ServiceMonitor
 # (фаза 9).
+#
+# api и worker обнаруживаются через DNS, а не задаются статической целью: под
+# `make up-prod` за каждым именем стоят две реплики, embedded DNS Docker отдаёт
+# все их адреса, а статический target скрейпил бы только первый.
 
 global:
   scrape_interval: 10s
@@ -12,16 +15,26 @@ scrape_configs:
   # api и worker отдают метрики со своего /metrics: и наши бизнес-метрики
   # (раздел 9.3), и go_*/process_* от рантайма.
   - job_name: payload-api
-    static_configs:
-      - targets: ["api:8080"]
-        labels:
-          service: payload-api
+    dns_sd_configs:
+      - names: ["api"]
+        type: A
+        port: 8080
+        refresh_interval: 15s
+    # В dns_sd лейблы задаются только через relabel: service остаётся тем же
+    # именем, что в Jaeger (service.name) и в лейблах Loki.
+    relabel_configs:
+      - target_label: service
+        replacement: payload-api
 
   - job_name: payload-worker
-    static_configs:
-      - targets: ["worker:8081"]
-        labels:
-          service: payload-worker
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 8081
+        refresh_interval: 15s
+    relabel_configs:
+      - target_label: service
+        replacement: payload-worker
 
   # Коллектор: и его собственная телеметрия (:8888), и prometheus-экспортёр
   # metrics-конвейера (:8889).

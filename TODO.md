@@ -369,29 +369,100 @@
 >
 > Новые переменные сверх раздела 13: `QUEUE_DEPTH_INTERVAL=15s`, версии
 > образов стека и `HOST_*` порты Grafana / Jaeger / Prometheus / Loki / Alloy /
-> коллектора. `OTEL_EXPORTER_OTLP_ENDPOINT` в `.env` теперь **пустой**:
-> без коллектора экспортёр только сорил бы ошибками, а `make up-obs`
-> подставляет адрес сам.
+> коллектора. `OTEL_EXPORTER_OTLP_ENDPOINT` в `.env` **пустой**: без
+> коллектора экспортёр только сорил бы ошибками, адрес подставляет compose.
+>
+> ⚠️ **Обновлено фазой 8:** стек наблюдаемости переехал из профиля
+> `observability` базового файла в **prod-контур**
+> (`docs/adr/0020-observability-in-prod-contour.md`). Целей `make up-obs` и
+> `make up-prod-obs` больше нет: наблюдаемость поднимается вместе с
+> `make up-prod`, а `make up` — это чистый dev-контур без Jaeger, Grafana,
+> Prometheus и Loki. Всё, что проверено выше, воспроизводится на prod-контуре.
 
 ---
 
 ## Фаза 8. Docker и Compose
 
-- [ ] `deploy/docker/Dockerfile.api` и `Dockerfile.worker` — multi-stage, `CGO_ENABLED=0`, distroless nonroot, версия через `-ldflags -X`
-- [ ] `.dockerignore`
-- [ ] `deploy/compose/docker-compose.yml` — весь стек: api (2 реплики + nginx), worker (2 реплики), postgres, minio + createbuckets, nats (JetStream), wiremock, otel-collector, jaeger, prometheus, loki, promtail, grafana
+- [x] `deploy/docker/Dockerfile.api` и `Dockerfile.worker` — multi-stage, `CGO_ENABLED=0`, distroless nonroot, версия через `-ldflags -X`
+      (один корневой `Dockerfile` со стадиями `prod-api` / `prod-worker` —
+      `docs/adr/0010-*`; размер образа 40 MB против целевых 25 MB —
+      `docs/adr/0019-*`)
+- [x] `.dockerignore`
+      (дополнен в фазе 8: `deploy/`, `Dockerfile`, compose-файлы, `Makefile`,
+      `.air.*.toml` в контекст сборки больше не попадают)
+- [x] `deploy/compose/docker-compose.yml` — весь стек: api (2 реплики + nginx), worker (2 реплики), postgres, minio + createbuckets, nats (JetStream), wiremock, otel-collector, jaeger, prometheus, loki, promtail, grafana
       (postgres, minio + createbuckets и nats добавлены в фазе 4, wiremock —
-      в фазе 5, стек наблюдаемости — в фазе 7 под профилем `observability`,
-      Alloy вместо promtail; остаются реплики за nginx)
+      в фазе 5, Alloy вместо promtail. Раскладка — два файла: базовый
+      `docker-compose.yml` держит dev-контур и инфраструктуру, а реплики за
+      nginx **и весь стек наблюдаемости** живут в overlay
+      `docker-compose.prod.yml` — `make up-prod`, `docs/adr/0018-*`,
+      `docs/adr/0020-*`)
 - [x] `healthcheck` для всех зависимостей + `depends_on: condition: service_healthy`
       (для postgres / minio / nats — сделано в фазе 4)
 - [x] Отдельный сервис `migrate` — прогон миграций до старта api/worker
       (`migrate-up`, сделано в фазе 4)
 - [x] `make up` / `make down` / `make logs`
-      (+ `make up-obs` под стек наблюдаемости, фаза 7)
-- [ ] `make smoke` — скрипт: загрузить sample-файл, дождаться `succeeded`, проверить `/metrics`
+      (в фазе 8 добавлены `up-prod` и `logs-prod`, `down` снимает любой
+      контур; целей `up-obs` / `up-prod-obs` больше нет — наблюдаемость
+      входит в `up-prod`, `docs/adr/0020-*`)
+- [x] `make smoke` — скрипт: загрузить sample-файл, дождаться `succeeded`, проверить `/metrics`
+      (`deploy/scripts/smoke.sh` — bash + curl, без jq; файл генерирует сам,
+      фикстуры остаются фазе 10)
 
 **Готово когда:** `make up && make smoke` проходит на чистой машине с нуля.
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (14.08.2026). `make lint` → 0 issues, `make test -race`
+> зелёный. Критерий фазы проверен с нуля (`down -v`) **для обоих контуров**:
+> `make up && make smoke` и `make up-prod && make smoke` — задача проходит путь
+> до `succeeded` за 2 s, `jobs_created_total` есть в `/metrics` api,
+> `jobs_completed_total` — в `/metrics` воркера.
+>
+> Prod-контур (`docker-compose.prod.yml`, `make up-prod`) поднимает api и
+> worker из distroless-стадий по две реплики, единственный вход — nginx.
+> Проверено на живом стенде:
+> - балансировка идёт на обе реплики (`upstream_addr` в JSON-логе nginx:
+>   `…12:8080` и `…14:8080`; служебный порт воркера — `…13:8081` и `…15:8081`);
+> - обе реплики воркера берут задачи из очереди (6 задач → 4 и 1 обработаны,
+>   одна ушла в retry);
+> - `413` на sparse-файле 513 MiB приходит **после 1.3 MB отданных байт** —
+>   ранний отказ по `Content-Length`, nginx тело не буферизует; `415` — тоже
+>   Problem Details с `trace_id`;
+> - `client_ip` в логах api за прокси — адрес хоста, а не nginx
+>   (`X-Forwarded-For` + `TRUSTED_PROXIES_PROD`);
+> - graceful shutdown **доигрывается до конца** («shutdown signal received,
+>   draining» → «api stopped»; у воркера — «consumer stopped, all in-flight
+>   messages finished» → «worker stopped»). Это закрывает замечание фазы 6:
+>   в dev-контуре его обрывал `air` с `kill_delay = "2s"`;
+> - наблюдаемость репликацию переживает: **один трейс из 13 спанов**
+>   (`payload-api` → `payload-worker`), по его `trace_id` в Loki находятся логи
+>   обеих сторон, логи nginx лежат там же под `service=payload-nginx`, а
+>   Prometheus скрейпит **все четыре** реплики.
+>
+> Стек наблюдаемости по ходу фазы **переехал из профиля `observability`
+> базового файла в prod-контур**: `make up` — чистый dev-контур (7
+> контейнеров, без Jaeger / Grafana / Prometheus / Loki), `make up-prod` — 13
+> контейнеров вместе со всей телеметрией. Целей `up-obs` и `up-prod-obs`
+> больше нет, профиля `observability` тоже; адрес коллектора задаётся
+> `environment` в overlay, а переменная-цель Makefile удалена
+> (`docs/adr/0020-observability-in-prod-contour.md`, частично заменяет
+> `docs/adr/0017-*`).
+>
+> Решения фазы: overlay-файл вместо реплик в базовом compose, `resolver` +
+> переменная в `proxy_pass` (иначе nginx навсегда прибивается к одной реплике),
+> второй `server`-блок под `/metrics` воркера, `client_max_body_size 0` и
+> DNS-SD в Prometheus — всё в `docs/adr/0018-prod-compose-overlay-and-nginx.md`;
+> размер образа 40 MB против целевых 25 MB раздела 10.1 — в
+> `docs/adr/0019-image-size-over-the-target.md`.
+>
+> Новые переменные сверх раздела 13: `NGINX_VERSION`, `API_REPLICAS`,
+> `WORKER_REPLICAS`, `TRUSTED_PROXIES_PROD` (+ переменные самого smoke-скрипта:
+> `SMOKE_API_URL`, `SMOKE_WORKER_URL`, `SMOKE_TIMEOUT`, `SMOKE_READY_TIMEOUT`,
+> `SMOKE_POLL_INTERVAL`, `SMOKE_METRIC_TRIES`).
+>
+> Мелочь, пойманная по ходу: правка bind-mounted конфига через переписывание
+> файла меняет inode, поэтому `POST /-/reload` Prometheus'а возвращает 200, но
+> продолжает работать со старыми целями — конфиг подхватывается только
+> пересозданием контейнера.
 
 ---
 

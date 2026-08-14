@@ -12,3 +12,14 @@ docs/
 *.md
 *.log
 coverage.out
+
+# Артефакты деплоя и сборки: в контекст образа не нужны ни один из них.
+# deploy/ монтируется в контейнеры compose'ом (wiremock, nginx, стек
+# наблюдаемости), а не копируется внутрь; Dockerfile и compose-файлы описывают
+# сборку, но сами в неё не входят. migrations/ и test/ остаются: их
+# используют тесты стадии `test` (go:embed *.sql, testcontainers).
+deploy/
+Dockerfile
+docker-compose*.yml
+.air.*.toml
+Makefile

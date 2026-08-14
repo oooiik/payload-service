@@ -26,19 +26,19 @@ LDFLAGS              := -X github.com/oooiik/payload-service/internal/observabil
 
 COMPOSE       := docker compose
 COMPOSE_TOOLS := docker compose --profile tools
-COMPOSE_OBS   := docker compose --profile observability
 
-# Адрес коллектора, который получают api и worker под `make up-obs`.
-# В .env он пустой намеренно: без поднятого коллектора экспортёр писал бы
-# ошибку доставки каждые несколько секунд (docs/adr/0017).
-OTEL_COLLECTOR_ENDPOINT ?= http://otel-collector:4317
+# Prod-контур: тот же базовый файл плюс overlay, который подменяет api и
+# worker на распределяемые образы в двух репликах за nginx и добавляет стек
+# наблюдаемости (docs/adr/0018, docs/adr/0019, docs/adr/0020).
+# `down` тоже идёт через него, чтобы снимать контейнеры любого контура.
+COMPOSE_PROD := docker compose -f docker-compose.yml -f docker-compose.prod.yml
 
 .PHONY: help build run-api run-worker lint test test-integration test-e2e coverage \
-        up up-obs down logs dev migrate-up migrate-down smoke docker-build helm-lint \
-        openapi-validate cache-dirs
+        up up-prod prod-urls down logs logs-prod dev \
+        migrate-up migrate-down smoke docker-build helm-lint openapi-validate cache-dirs
 
 help: ## показать список целей
-	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
+	@grep -hE '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
 # --- сборка и запуск на хосте ---
@@ -92,16 +92,25 @@ cache-dirs:
 dev: cache-dirs ## поднять api и worker с live-reload (air)
 	$(COMPOSE) up --build api worker
 
-up: cache-dirs ## поднять стек приложения в фоне
+# Dev-контур: только приложение и его инфраструктура, семь контейнеров.
+# Наблюдаемости здесь нет намеренно — она в prod-контуре (docs/adr/0020).
+up: cache-dirs ## поднять dev-контур в фоне (api и worker под air, без наблюдаемости)
 	$(COMPOSE) up -d --build
 
-# Стек наблюдаемости поднимается отдельной целью: шесть контейнеров заметно
-# нагружают машину, а повседневной разработке они не нужны (docs/adr/0017).
-# Переменная-цель переопределяет пустое значение из .env, поэтому api и worker
-# пересоздаются уже с адресом коллектора.
-up-obs: OTEL_EXPORTER_OTLP_ENDPOINT := $(OTEL_COLLECTOR_ENDPOINT)
-up-obs: cache-dirs ## поднять стек вместе с наблюдаемостью (Grafana, Jaeger, Prometheus, Loki)
-	$(COMPOSE_OBS) up -d --build
+# Prod-контур: distroless-образы, по две реплики api и worker, единственный
+# вход — nginx на тех же портах, что публикует dev-контур, плюс весь стек
+# наблюдаемости. Оба контура делят инфраструктуру и имя проекта, поэтому
+# `up-prod` пересоздаёт api и worker, если до этого был поднят `up`
+# (docs/adr/0018, docs/adr/0020).
+up-prod: ## поднять prod-контур: 2 реплики api и worker за nginx + наблюдаемость
+	$(COMPOSE_PROD) up -d --build
+	@$(MAKE) --no-print-directory prod-urls
+
+prod-urls:
+	@echo
+	@echo "  API (nginx)      http://localhost:$(or $(HOST_API_PORT),8080)"
+	@echo "  worker /metrics  http://localhost:$(or $(HOST_WORKER_PORT),8081)/metrics"
+	@echo "  реплики          api=$(or $(API_REPLICAS),2) worker=$(or $(WORKER_REPLICAS),2)"
 	@echo
 	@echo "  Grafana     http://localhost:$(or $(HOST_GRAFANA_PORT),3000)"
 	@echo "  Jaeger      http://localhost:$(or $(HOST_JAEGER_PORT),16686)"
@@ -109,11 +118,14 @@ up-obs: cache-dirs ## поднять стек вместе с наблюдаем
 	@echo "  Loki        http://localhost:$(or $(HOST_LOKI_PORT),3100)"
 	@echo "  Alloy       http://localhost:$(or $(HOST_ALLOY_PORT),12345)"
 
-down: ## остановить стек (включая наблюдаемость)
-	$(COMPOSE_OBS) down
+down: ## остановить стек (любой контур)
+	$(COMPOSE_PROD) down
 
 logs: ## логи всех сервисов
 	$(COMPOSE) logs -f --tail=100
+
+logs-prod: ## логи prod-контура (все реплики и nginx)
+	$(COMPOSE_PROD) logs -f --tail=100
 
 docker-build: ## собрать production-образы api и worker
 	docker build --target prod-api   --build-arg VERSION=$(VERSION) -t $(COMPOSE_PROJECT_NAME)-api:$(VERSION) .
@@ -127,10 +139,14 @@ migrate-up: ## применить миграции
 migrate-down: ## откатить последнюю миграцию
 	$(COMPOSE_TOOLS) run --rm migrate -path=/migrations -database "$(POSTGRES_DSN)" down 1
 
-# --- цели, наполняемые в следующих фазах ---
+# --- проверка поднятого стенда ---
 
-smoke: ## smoke-тест поднятого стека (фаза 8)
-	@echo "smoke: появится в фазе 8 (deploy/scripts/smoke.sh)"
+# Один и тот же скрипт проверяет оба контура: порты у них совпадают, разница
+# только в том, стоит ли за ними nginx.
+smoke: ## smoke-тест поднятого стенда: upload → succeeded → /metrics
+	bash deploy/scripts/smoke.sh
+
+# --- цели, наполняемые в следующих фазах ---
 
 helm-lint: ## проверка helm chart (фаза 9)
 	@echo "helm-lint: появится в фазе 9 (deploy/helm/payload-service)"
