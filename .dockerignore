@@ -19,6 +19,9 @@ coverage.out
 # сборку, но сами в неё не входят. migrations/ и test/ остаются: их
 # используют тесты стадии `test` (go:embed *.sql, testcontainers).
 deploy/
+# ...кроме маппингов мока: стадия prod-wiremock печёт их в образ для k8s,
+# где bind-mount из compose недоступен (docs/adr/0021).
+!deploy/wiremock/mappings
 Dockerfile
 docker-compose*.yml
 .air.*.toml

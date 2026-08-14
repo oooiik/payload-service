@@ -1,0 +1,99 @@
+{{- if .Values.migration.enabled }}
+{{- /*
+Прогон golang-migrate. SQL запечён в образ prod-migrate: .Files чарта не
+дотягиваются до корневого migrations/, а расходящаяся копия схемы —
+худшее, что можно завести в проекте (docs/adr/0021).
+
+Два режима, см. migration.hook в values:
+  hook: true  — Helm-хук pre-install,pre-upgrade, схема готова до старта
+                подов (раздел 10.3). Требует уже работающей БД, поэтому
+                годится для внешнего PostgreSQL.
+  hook: false — обычный ресурс релиза: с включённым subchart'ом БД
+                создаётся одновременно с Job'ом, а initContainer ниже
+                дожидается её. Имя содержит номер ревизии, потому что
+                spec Job'а неизменяем и upgrade не смог бы его переписать.
+*/ -}}
+{{- $waitForDB := and .Values.migration.waitForDatabase.enabled (or (not (empty .Values.secrets.postgresDSN)) .Values.postgresql.enabled) -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  {{- if .Values.migration.hook }}
+  name: {{ include "payload-service.fullname" . }}-migrate
+  {{- else }}
+  name: {{ include "payload-service.fullname" . }}-migrate-{{ .Release.Revision }}
+  {{- end }}
+  labels:
+    {{- include "payload-service.componentLabels" (dict "ctx" . "component" "migrate") | nindent 4 }}
+  {{- if .Values.migration.hook }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  {{- end }}
+spec:
+  backoffLimit: {{ .Values.migration.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migration.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "payload-service.componentLabels" (dict "ctx" . "component" "migrate") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      {{- /* В хук-режиме ServiceAccount релиза ещё не создан — хуки идут
+             раньше обычных ресурсов, и под с несуществующим SA не
+             запустился бы вовсе. Прав в кластере Job'у не нужно, поэтому
+             берётся default с отключённым токеном. */}}
+      {{- if not .Values.migration.hook }}
+      serviceAccountName: {{ include "payload-service.serviceAccountName" . }}
+      {{- end }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if $waitForDB }}
+      initContainers:
+        - name: wait-for-postgres
+          image: {{ include "payload-service.image" (dict "ctx" . "image" .Values.migration.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          {{- /* Тот же образ: в нём есть busybox nc, отдельный тянуть незачем. */}}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              deadline=$(( $(date +%s) + {{ .Values.migration.waitForDatabase.timeoutSeconds }} ))
+              until nc -z {{ include "payload-service.postgresHostPort" . }}; do
+                if [ "$(date +%s)" -ge "$deadline" ]; then
+                  echo "postgres не ответил за {{ .Values.migration.waitForDatabase.timeoutSeconds }}s" >&2
+                  exit 1
+                fi
+                echo "ждём postgres..."
+                sleep 2
+              done
+          resources:
+            {{- toYaml .Values.migration.resources | nindent 12 }}
+      {{- end }}
+      containers:
+        - name: migrate
+          image: {{ include "payload-service.image" (dict "ctx" . "image" .Values.migration.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          {{- /* DSN приходит из Secret и подставляется kubelet'ом через
+                 $(VAR) — в манифесте пароля нет. */}}
+          args:
+            - "-path=/migrations"
+            - "-database=$(POSTGRES_DSN)"
+            - "up"
+          env:
+            - name: POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "payload-service.migrationSecretName" . }}
+                  key: POSTGRES_DSN
+          resources:
+            {{- toYaml .Values.migration.resources | nindent 12 }}
+{{- end }}

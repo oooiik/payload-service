@@ -1,0 +1,33 @@
+{{- /*
+Бюджет отказа: при drain'е ноды k8s не вынесет последнюю реплику. Для
+воркера это защита не от простоя API, а от потери пропускной способности —
+задачи не теряются в любом случае (они не заACKены), но очередь перестала
+бы разбираться.
+*/ -}}
+{{- if .Values.api.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "payload-service.fullname" . }}-api
+  labels:
+    {{- include "payload-service.componentLabels" (dict "ctx" . "component" "api") | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.api.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "payload-service.componentSelectorLabels" (dict "ctx" . "component" "api") | nindent 6 }}
+{{- end }}
+{{- if .Values.worker.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "payload-service.fullname" . }}-worker
+  labels:
+    {{- include "payload-service.componentLabels" (dict "ctx" . "component" "worker") | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.worker.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "payload-service.componentSelectorLabels" (dict "ctx" . "component" "worker") | nindent 6 }}
+{{- end }}

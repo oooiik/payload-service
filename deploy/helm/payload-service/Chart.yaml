@@ -1,0 +1,43 @@
+apiVersion: v2
+name: payload-service
+description: Асинхронная обработка payload'ов — REST API, воркер и очередь JetStream
+type: application
+
+# version — версия самого чарта, appVersion — версия образов api/worker,
+# которая подставляется в image.tag, когда tag в values пуст.
+version: 0.1.0
+appVersion: "0.1.0"
+
+keywords:
+  - payload
+  - jobs
+  - nats
+  - jetstream
+home: https://github.com/oooiik/payload-service
+sources:
+  - https://github.com/oooiik/payload-service
+
+maintainers:
+  - name: oooiik
+
+# Инфраструктура — subchart'ы под условием. В values.yaml (dev) все три
+# включены, и `helm install` поднимает рабочий сервис одной командой; в
+# values-prod.yaml выключены, и адреса берутся из external* (docs/adr/0021).
+#
+# ВНИМАНИЕ по версиям bitnami: взяты последние чарты, у которых appVersion —
+# PostgreSQL 16 (ограничение проекта). Публичные образы bitnami/* этих версий
+# удалены из Docker Hub, поэтому values подменяют репозиторий на
+# bitnamilegacy/* — подробности и последствия в docs/adr/0021.
+dependencies:
+  - name: postgresql
+    version: 15.5.38
+    repository: https://charts.bitnami.com/bitnami
+    condition: postgresql.enabled
+  - name: minio
+    version: 17.0.21
+    repository: https://charts.bitnami.com/bitnami
+    condition: minio.enabled
+  - name: nats
+    version: 2.14.4
+    repository: https://nats-io.github.io/k8s/helm/charts/
+    condition: nats.enabled

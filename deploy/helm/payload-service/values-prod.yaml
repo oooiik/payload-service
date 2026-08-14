@@ -1,0 +1,148 @@
+####################################################################
+# Боевой контур: инфраструктура снаружи релиза, секреты — из готового
+# Secret'а кластера, мок обработчика выключен.
+#
+#   helm upgrade --install payload deploy/helm/payload-service \
+#     -f deploy/helm/payload-service/values-prod.yaml \
+#     --set external.s3Endpoint=... --set external.natsURL=...
+#
+# Значения, не перечисленные здесь, наследуются из values.yaml.
+####################################################################
+
+## В прод-реестре образы уже опубликованы, поэтому Always: тег может быть
+## перезаписан при hotfix, а IfNotPresent оставил бы старый слой на ноде.
+image:
+  pullPolicy: Always
+
+####################################################################
+# Инфраструктура — снаружи. БД внутри релиза жила бы ровно до первого
+# `helm uninstall`, а очередь и хранилище переживают приложение.
+####################################################################
+postgresql:
+  enabled: false
+minio:
+  enabled: false
+nats:
+  enabled: false
+wiremock:
+  enabled: false
+
+external:
+  ## Заполнить под свой контур (или подать через --set / отдельный values).
+  s3Endpoint: minio.data.svc.cluster.local:9000
+  natsURL: nats://nats.messaging.svc.cluster.local:4222
+  processorBaseURL: http://processor.processing.svc.cluster.local:8080
+
+secrets:
+  ## Чарт не создаёт Secret и не хранит ни одного пароля: ключи
+  ## POSTGRES_DSN, S3_ACCESS_KEY и S3_SECRET_KEY берутся отсюда.
+  existingSecret: payload-service-secrets
+
+####################################################################
+# Приложение
+####################################################################
+config:
+  app:
+    env: prod
+    logLevel: info
+
+  s3:
+    useSSL: true
+    ## Хост, на который подписываются presigned URL: клиент забирает файл
+    ## по нему из внешнего мира, а не через внутренний адрес.
+    publicEndpoint: s3.example.com
+
+  nats:
+    ## Кластер JetStream из трёх узлов (раздел 7.1).
+    streamReplicas: 3
+
+  processor:
+    ## Внешний сервис настоящий — сценарии мока выключены полностью.
+    mockFailureRate: 0
+    mockTimeoutRate: 0
+    mockSlowRate: 0
+    mockRejectRate: 0
+
+  otel:
+    ## Коллектор в кластере; без адреса трейсы никуда не уедут.
+    endpoint: http://otel-collector.observability.svc.cluster.local:4317
+    ## Сэмплирование 10%: полный поток трейсов на боевой нагрузке —
+    ## лишний объём в бэкенде без прироста информации (раздел 9.2).
+    tracesSamplerArg: "0.1"
+
+####################################################################
+# Миграции: БД внешняя и уже работает, поэтому Job — полноценный хук
+# pre-install/pre-upgrade и завершается до старта новых подов
+# (раздел 10.3). initContainer не нужен.
+####################################################################
+migration:
+  hook: true
+  waitForDatabase:
+    enabled: false
+
+####################################################################
+# Масштаб и доступность
+####################################################################
+api:
+  autoscaling:
+    minReplicas: 3
+    maxReplicas: 10
+  pdb:
+    minAvailable: 2
+  ## В боевом кластере несколько зон, и перекос между ними недопустим:
+  ## DoNotSchedule вместо ScheduleAnyway.
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+
+worker:
+  autoscaling:
+    minReplicas: 3
+    maxReplicas: 20
+  pdb:
+    minAvailable: 2
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+
+####################################################################
+# Доступ снаружи и наблюдаемость
+####################################################################
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+    ## Раскомментировать, если сертификаты выпускает cert-manager:
+    ## cert-manager.io/cluster-issuer: letsencrypt-prod
+  hosts:
+    - host: payload.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: payload-service-tls
+      hosts:
+        - payload.example.com
+
+serviceMonitor:
+  enabled: true
+  ## Подставить лейбл, по которому ваш Prometheus Operator отбирает цели.
+  labels:
+    release: kube-prometheus-stack
+
+## helm test поднимает под с внешним образом curl — в закрытом контуре
+## это лишняя зависимость от публичного реестра.
+tests:
+  enabled: false

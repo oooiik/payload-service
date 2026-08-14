@@ -22,3 +22,7 @@ Thumbs.db
 
 # AI orchestrator scratch workspace, not part of the shipped project.
 .orch/
+
+# Helm subcharts are restored from Chart.lock by `make helm-deps`; the
+# downloaded archives themselves don't belong in the repository.
+deploy/helm/*/charts/*.tgz

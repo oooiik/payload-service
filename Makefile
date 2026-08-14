@@ -33,9 +33,15 @@ COMPOSE_TOOLS := docker compose --profile tools
 # `down` тоже идёт через него, чтобы снимать контейнеры любого контура.
 COMPOSE_PROD := docker compose -f docker-compose.yml -f docker-compose.prod.yml
 
+# Helm chart фазы 9. Имя релиза совпадает с именем чарта намеренно: иначе
+# Helm склеивает их в payload-payload-service.
+HELM_CHART   := deploy/helm/payload-service
+HELM_RELEASE ?= payload-service
+
 .PHONY: help build run-api run-worker lint test test-integration test-e2e coverage \
         up up-prod prod-urls down logs logs-prod dev \
-        migrate-up migrate-down smoke docker-build helm-lint openapi-validate cache-dirs
+        migrate-up migrate-down smoke docker-build \
+        helm-lint helm-deps helm-template openapi-validate cache-dirs
 
 help: ## показать список целей
 	@grep -hE '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -127,9 +133,17 @@ logs: ## логи всех сервисов
 logs-prod: ## логи prod-контура (все реплики и nginx)
 	$(COMPOSE_PROD) logs -f --tail=100
 
-docker-build: ## собрать production-образы api и worker
+docker-build: ## собрать production-образы api, worker, migrate и wiremock
 	docker build --target prod-api   --build-arg VERSION=$(VERSION) -t $(COMPOSE_PROJECT_NAME)-api:$(VERSION) .
 	docker build --target prod-worker --build-arg VERSION=$(VERSION) -t $(COMPOSE_PROJECT_NAME)-worker:$(VERSION) .
+	# Образы для Helm: миграции и мок обработчика несут свои данные внутри —
+	# в k8s bind-mount'ов из compose нет (docs/adr/0021).
+	# Версии базовых образов берутся из .env — те же, что использует compose,
+	# иначе мок и мигратор в k8s разъехались бы с локальным стендом.
+	docker build --target prod-migrate  --build-arg MIGRATE_VERSION=$(MIGRATE_VERSION) \
+		-t $(COMPOSE_PROJECT_NAME)-migrate:$(VERSION) .
+	docker build --target prod-wiremock --build-arg WIREMOCK_VERSION=$(WIREMOCK_VERSION) \
+		-t $(COMPOSE_PROJECT_NAME)-wiremock:$(VERSION) .
 
 # --- миграции (через docker, версия образа в .env) ---
 
@@ -148,8 +162,18 @@ smoke: ## smoke-тест поднятого стенда: upload → succeeded �
 
 # --- цели, наполняемые в следующих фазах ---
 
-helm-lint: ## проверка helm chart (фаза 9)
-	@echo "helm-lint: появится в фазе 9 (deploy/helm/payload-service)"
+helm-lint: helm-deps ## проверить helm chart на dev- и prod-значениях
+	helm lint $(HELM_CHART)
+	helm lint $(HELM_CHART) -f $(HELM_CHART)/values-prod.yaml
+
+helm-deps: ## скачать subchart'ы (postgresql, minio, nats) в charts/
+	# build ставит ровно то, что записано в Chart.lock; update меняет сам lock
+	# и потому нужен только когда lock'а ещё нет или зависимости менялись.
+	@helm dependency build $(HELM_CHART) || helm dependency update $(HELM_CHART)
+
+helm-template: helm-deps ## отрендерить манифесты обоих контуров в stdout
+	helm template $(HELM_RELEASE) $(HELM_CHART)
+	helm template $(HELM_RELEASE) $(HELM_CHART) -f $(HELM_CHART)/values-prod.yaml
 
 openapi-validate: ## валидация docs/openapi.yaml (фаза 11)
 	@echo "openapi-validate: появится в фазе 11 (docs/openapi.yaml)"

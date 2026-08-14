@@ -1,0 +1,75 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+Опциональная политика (раздел 10.3). Выключена по умолчанию: в кластере
+без CNI, умеющего NetworkPolicy, объект молча ничего не делает и создаёт
+ложное ощущение защиты, а в кластере с ним слишком узкие правила ломают
+связность — включать осознанно.
+*/ -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "payload-service.fullname" . }}-api
+  labels:
+    {{- include "payload-service.componentLabels" (dict "ctx" . "component" "api") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "payload-service.componentSelectorLabels" (dict "ctx" . "component" "api") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - {{- if .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.service.port }}
+  egress:
+    {{- /* DNS нужен всем: без него не резолвятся ни БД, ни хранилище. */}}
+    - to: []
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if .Values.networkPolicy.allowExternalEgress }}
+    - {}
+    {{- else }}
+    - to:
+        - podSelector: {}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "payload-service.fullname" . }}-worker
+  labels:
+    {{- include "payload-service.componentLabels" (dict "ctx" . "component" "worker") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "payload-service.componentSelectorLabels" (dict "ctx" . "component" "worker") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    {{- /* Входящий трафик воркеру нужен только под probes и скрейп метрик. */}}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.worker.service.port }}
+  egress:
+    - to: []
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if .Values.networkPolicy.allowExternalEgress }}
+    - {}
+    {{- else }}
+    - to:
+        - podSelector: {}
+    {{- end }}
+{{- end }}

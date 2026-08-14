@@ -1,0 +1,13 @@
+.DS_Store
+.git/
+.gitignore
+.idea/
+.vscode/
+*.tmproj
+*.swp
+*.bak
+*.orig
+*~
+# charts/*.tgz здесь исключать нельзя: .helmignore действует и при загрузке
+# чарта, поэтому Helm перестал бы видеть скачанные зависимости.
+tmp/

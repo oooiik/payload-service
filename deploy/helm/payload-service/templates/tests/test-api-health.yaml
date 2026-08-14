@@ -1,0 +1,36 @@
+{{- if .Values.tests.enabled }}
+{{- /*
+`helm test <release>`: проверяет, что Service api резолвится и сервис
+отвечает на обе пробы. Полноценный сквозной сценарий — это make smoke на
+compose и e2e-тесты фазы 10; здесь достаточно того, что релиз живой.
+*/ -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "payload-service.fullname" . }}-test-api-health
+  labels:
+    {{- include "payload-service.componentLabels" (dict "ctx" . "component" "test") | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: curl
+      image: {{ printf "%s:%s" .Values.tests.image.repository .Values.tests.image.tag }}
+      securityContext:
+        {{- toYaml .Values.containerSecurityContext | nindent 8 }}
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          base="http://{{ include "payload-service.fullname" . }}-api:{{ .Values.api.service.port }}"
+          echo "GET $base/healthz"
+          curl -fsS --max-time 10 "$base/healthz"
+          echo
+          echo "GET $base/readyz"
+          curl -fsS --max-time 10 "$base/readyz"
+          echo
+{{- end }}

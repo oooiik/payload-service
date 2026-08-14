@@ -1,0 +1,592 @@
+####################################################################
+# Значения по умолчанию — dev-контур: `helm install payload .` поднимает
+# рабочий сервис вместе с PostgreSQL, MinIO, NATS и моком обработчика.
+# Для боевого контура есть values-prod.yaml (инфраструктура снаружи).
+####################################################################
+
+nameOverride: ""
+fullnameOverride: ""
+
+## Общий реестр для всех четырёх образов проекта. Репозиторий и тег
+## задаются на каждый компонент отдельно; пустой tag → .Chart.AppVersion.
+image:
+  registry: ghcr.io
+  pullPolicy: IfNotPresent
+  ## Имена secret'ов типа kubernetes.io/dockerconfigjson
+  pullSecrets: []
+
+####################################################################
+# API
+####################################################################
+api:
+  replicaCount: 2
+
+  image:
+    repository: oooiik/payload-service-api
+    tag: ""
+
+  service:
+    type: ClusterIP
+    port: 8080
+
+  ## Раздел 10.4 System Design
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  ## maxUnavailable: 0 — во время выката ни одна реплика не выводится
+  ## раньше, чем поднимется замена.
+  updateStrategy:
+    maxUnavailable: 0
+    maxSurge: 1
+
+  ## SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT должны укладываться в это окно,
+  ## иначе kubelet убьёт под посреди graceful shutdown (раздел 10.5).
+  terminationGracePeriodSeconds: 60
+
+  ## /readyz проверяет PostgreSQL, MinIO и NATS, поэтому под считается
+  ## готовым только когда зависимости живы; /healthz отвечает всегда,
+  ## пока процесс жив, и не должен перезапускать под из-за лежащей БД.
+  livenessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readinessProbe:
+    initialDelaySeconds: 3
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+  startupProbe:
+    enabled: true
+    periodSeconds: 3
+    failureThreshold: 20
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+    ## Вверх — быстро, вниз — консервативно (раздел 10.4).
+    behavior:
+      scaleUp:
+        stabilizationWindowSeconds: 60
+        policies:
+          - type: Percent
+            value: 100
+            periodSeconds: 60
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pod
+            value: 1
+            periodSeconds: 120
+
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+  ## Реплики разъезжаются по нодам; ScheduleAnyway — чтобы на
+  ## одноузловом кластере (kind/minikube) под всё равно встал.
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: {}
+
+####################################################################
+# Worker
+####################################################################
+worker:
+  replicaCount: 2
+
+  image:
+    repository: oooiik/payload-service-worker
+    tag: ""
+
+  ## Служебный порт: только /healthz, /readyz и /metrics (раздел 9.6).
+  service:
+    type: ClusterIP
+    port: 8081
+
+  ## Видео тяжелее, поэтому лимиты выше, чем у api (раздел 10.4).
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  updateStrategy:
+    maxUnavailable: 0
+    maxSurge: 1
+
+  ## WORKER_DRAIN_TIMEOUT (45s) + запас: воркер дообрабатывает взятые
+  ## задачи, и убить его раньше — значит вернуть их в очередь.
+  terminationGracePeriodSeconds: 60
+
+  livenessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readinessProbe:
+    initialDelaySeconds: 3
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+  startupProbe:
+    enabled: true
+    periodSeconds: 3
+    failureThreshold: 20
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 20
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+    behavior:
+      scaleUp:
+        stabilizationWindowSeconds: 60
+        policies:
+          - type: Percent
+            value: 100
+            periodSeconds: 60
+      ## Снимать воркеры медленнее, чем api: под уходит вместе с
+      ## задачами, которые он держит в работе.
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pod
+            value: 1
+            periodSeconds: 180
+
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: {}
+
+####################################################################
+# Миграции (golang-migrate, SQL запечён в образ prod-migrate)
+####################################################################
+migration:
+  enabled: true
+
+  ## hook: true — Job становится Helm-хуком pre-install,pre-upgrade и
+  ## выполняется до старта подов, как требует раздел 10.3.
+  ##
+  ## В dev — false: хуки идут ДО установки subchart'ов, поэтому при
+  ## включённом postgresql хук ждал бы БД, которой ещё нет, и первая
+  ## установка встала бы по таймауту. Обычный Job создаётся вместе с
+  ## БД, а initContainer ниже дожидается её (docs/adr/0021).
+  hook: false
+
+  image:
+    repository: oooiik/payload-service-migrate
+    tag: ""
+
+  backoffLimit: 3
+  ## Потолок на весь Job: миграции этого проекта идут секунды, а не минуты.
+  activeDeadlineSeconds: 600
+
+  ## initContainer, который ждёт, пока порт БД начнёт отвечать.
+  ## Использует тот же образ (в нём есть busybox nc) — лишних не тянем.
+  waitForDatabase:
+    enabled: true
+    timeoutSeconds: 300
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+####################################################################
+# Мок внешнего сервиса обработки (WireMock, маппинги в образе)
+####################################################################
+wiremock:
+  ## В prod выключен: PROCESSOR_BASE_URL смотрит на настоящий сервис.
+  enabled: true
+
+  image:
+    repository: oooiik/payload-service-wiremock
+    tag: ""
+
+  replicaCount: 1
+
+  service:
+    type: ClusterIP
+    port: 8080
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 768Mi
+
+  ## Официальный образ WireMock стартует от root; под запускается от 1000
+  ## (проверено), но JVM пишет во временные файлы, поэтому
+  ## readOnlyRootFilesystem здесь не включаем.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop: ["ALL"]
+
+####################################################################
+# Конфигурация приложения (SYSTEM_DESIGN раздел 13)
+# Всё несекретное уезжает в ConfigMap как env-переменные.
+####################################################################
+config:
+  app:
+    ## dev | prod
+    env: dev
+    ## debug | info | warn | error
+    logLevel: info
+
+  http:
+    readTimeout: 30s
+    writeTimeout: 30s
+    shutdownTimeout: 30s
+    ## Пауза между «/readyz отдаёт 503» и остановкой listener'а: за это
+    ## время kube-proxy успевает убрать под из endpoints.
+    shutdownDelay: 5s
+    readyzTimeout: 2s
+    pollRetryAfter: 2s
+    problemBaseURL: https://docs.example.com/errors
+    ## Подсети, чьему X-Forwarded-For доверяет api. По умолчанию — сети
+    ## подов и сервисов: без этого rate limit считает весь трафик
+    ## из-за ingress-контроллера одним клиентом.
+    trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+
+  ## По умолчанию deny: пустой список origin'ов (раздел 11).
+  cors:
+    allowedOrigins: ""
+    allowedMethods: "GET,POST,OPTIONS"
+    allowedHeaders: "Content-Type,Idempotency-Key,X-Request-Id"
+    maxAge: 10m
+
+  limits:
+    ## 512 MiB
+    maxUploadBytes: 536870912
+    ## 1 MiB
+    maxTextBytes: 1048576
+    allowedMimeDocument: "application/pdf,application/msword,text/plain"
+    allowedMimeImage: "image/jpeg,image/png,image/webp,image/gif"
+    allowedMimeVideo: "video/mp4,video/quicktime,video/webm"
+    listDefaultLimit: 20
+    listMaxLimit: 100
+
+  ## Лимиты per-IP и per-pod (in-memory, ADR-0007): при HPA фактический
+  ## общий лимит умножается на число реплик.
+  rateLimit:
+    rps: 10
+    burst: 20
+    createRPS: 2
+    createBurst: 5
+    idleTTL: 10m
+
+  postgres:
+    maxOpenConns: 25
+    maxIdleConns: 5
+    connMaxLifetime: 30m
+
+  s3:
+    bucket: payloads
+    useSSL: false
+    region: us-east-1
+    ## Хост, на который подписывается presigned URL, если снаружи
+    ## хранилище доступно под другим именем (пусто → внутренний адрес).
+    publicEndpoint: ""
+    presignTTL: 15m
+    ## 16 MiB — потолок памяти на один аплоад
+    partSize: 16777216
+
+  nats:
+    stream: PAYLOADS
+    dlqStream: PAYLOADS_DLQ
+    consumer: worker-durable
+    ## Действует только при пустом backoff: JetStream подменяет ack_wait
+    ## первым элементом таблицы (docs/adr/0011).
+    ackWait: 120s
+    maxDeliver: 5
+    subjectPrefix: payloads
+    ## 1 для одноузлового dev-кластера, 3 для k8s с кластером NATS
+    ## (раздел 7.1). Должно быть ≤ числа реплик NATS.
+    streamReplicas: 1
+    streamMaxAge: 24h
+    dlqMaxAge: 168h
+    dedupWindow: 2m
+    maxAckPending: 256
+    backoff: "5s,15s,60s,300s"
+    ## Меньше половины фактического ack-окна (= первый элемент backoff).
+    heartbeatInterval: 2s
+    connectTimeout: 10s
+    reconnectWait: 2s
+
+  worker:
+    concurrency: 8
+    fetchBatch: 16
+    drainTimeout: 45s
+    queueDepthInterval: 15s
+
+  processor:
+    timeout: 30s
+    ## Доли одного броска, а не независимые вероятности; сумма ≤ 1
+    ## (docs/adr/0014). Все нули — детерминированное поведение мока.
+    mockFailureRate: 0.10
+    mockTimeoutRate: 0.05
+    mockSlowRate: 0.10
+    mockRejectRate: 0
+    maxResponseBytes: 1048576
+    maxIdleConnsPerHost: 32
+
+  otel:
+    ## Пусто → трейсы не экспортируются, но trace_id остаётся в логах и
+    ## ответах. Адрес OTLP-коллектора, например
+    ## http://otel-collector-opentelemetry-collector:4317
+    endpoint: ""
+    tracesSampler: parentbased_traceidratio
+    tracesSamplerArg: "1.0"
+
+  ## Произвольные дополнительные переменные в ConfigMap: {ИМЯ: значение}
+  extraEnv: {}
+
+####################################################################
+# Секреты
+####################################################################
+secrets:
+  ## Имя готового Secret в кластере. Если задано, чарт свой Secret не
+  ## создаёт и берёт ключи POSTGRES_DSN, S3_ACCESS_KEY, S3_SECRET_KEY
+  ## из указанного.
+  existingSecret: ""
+
+  ## DSN целиком. Пусто → собирается из subchart postgresql (см. helpers).
+  ## Для внешней БД заполняется здесь или подаётся через --set.
+  postgresDSN: ""
+
+  ## Ключи доступа к объектному хранилищу. При включённом subchart minio
+  ## теми же значениями создаётся его root-пользователь.
+  s3AccessKey: minioadmin
+  s3SecretKey: minioadmin
+
+####################################################################
+# Внешние зависимости (используются, когда соответствующий subchart
+# выключен). Формат — ровно тот, что ждёт internal/config.
+####################################################################
+external:
+  ## host[:port] без схемы, протокол выбирает config.s3.useSSL
+  s3Endpoint: ""
+  ## nats://host:4222[,nats://host2:4222]
+  natsURL: ""
+  ## Полный URL внешнего сервиса обработки; при wiremock.enabled=true
+  ## подставляется адрес мока.
+  processorBaseURL: ""
+
+####################################################################
+# Ingress
+####################################################################
+ingress:
+  enabled: true
+  className: nginx
+  ## proxy-body-size 0 обязателен: иначе ingress обрежет аплоад раньше,
+  ## чем сервис вернёт свой 413 с Problem Details и trace_id.
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+  hosts:
+    - host: payload.local
+      paths:
+        - path: /
+          pathType: Prefix
+  ## Пример для cert-manager:
+  ##   annotations:
+  ##     cert-manager.io/cluster-issuer: letsencrypt-prod
+  ##   tls:
+  ##     - secretName: payload-service-tls
+  ##       hosts: [payload.example.com]
+  tls: []
+
+####################################################################
+# Наблюдаемость
+####################################################################
+serviceMonitor:
+  ## По умолчанию выключен: без CRD Prometheus Operator установка упала бы.
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 10s
+  ## Лейблы, по которым Prometheus Operator отбирает ServiceMonitor'ы
+  ## (например release: kube-prometheus-stack).
+  labels: {}
+
+####################################################################
+# Сетевые политики (опционально, раздел 10.3)
+####################################################################
+networkPolicy:
+  enabled: false
+  ## Откуда разрешён вход на api. Пусто → разрешён вход отовсюду в
+  ## пределах кластера (ingress-контроллер обычно в своём namespace).
+  ingressFrom: []
+  ## Разрешать ли исходящий трафик наружу кластера (S3, внешний
+  ## обработчик). Выключение оставит только DNS и внутренние адреса.
+  allowExternalEgress: true
+
+####################################################################
+# helm test: под, который дёргает /healthz api после установки
+####################################################################
+tests:
+  enabled: true
+  image:
+    repository: curlimages/curl
+    tag: "8.11.1"
+
+####################################################################
+# Общий securityContext api и worker (раздел 10.3 и 11).
+# 65532 — nonroot из distroless-образа.
+####################################################################
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: ["ALL"]
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  ## Токен API-сервера сервисам не нужен: в кластер они не ходят.
+  automountServiceAccountToken: false
+
+####################################################################
+# Subchart'ы. Включены в dev, выключены в values-prod.yaml.
+####################################################################
+postgresql:
+  enabled: true
+  ## Публичные образы bitnami/* этой версии удалены из Docker Hub
+  ## (август 2025), поэтому берём архивный репозиторий — иначе под не
+  ## стартует с ImagePullBackOff. Подробности — docs/adr/0021.
+  image:
+    repository: bitnamilegacy/postgresql
+  volumePermissions:
+    image:
+      repository: bitnamilegacy/os-shell
+  metrics:
+    image:
+      repository: bitnamilegacy/postgres-exporter
+  auth:
+    username: app
+    password: app
+    database: payloads
+    ## Пароль суперпользователя; используется только внутри subchart'а.
+    postgresPassword: postgres
+  architecture: standalone
+  primary:
+    persistence:
+      enabled: true
+      size: 8Gi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+
+minio:
+  enabled: true
+  image:
+    repository: bitnamilegacy/minio
+  clientImage:
+    repository: bitnamilegacy/minio-client
+  ## Веб-консоль тянет собственный образ — его тоже нет в публичном
+  ## bitnami/*, иначе под консоли встал бы с ImagePullBackOff.
+  console:
+    image:
+      repository: bitnamilegacy/minio-object-browser
+  mode: standalone
+  ## Логин/пароль root-пользователя должны совпадать с secrets.s3*.
+  auth:
+    rootUser: minioadmin
+    rootPassword: minioadmin
+  defaultBuckets: payloads
+  persistence:
+    enabled: true
+    size: 10Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+nats:
+  enabled: true
+  config:
+    jetstream:
+      enabled: true
+      fileStore:
+        enabled: true
+        pvc:
+          enabled: true
+          size: 10Gi
+    ## Кластер из трёх узлов — в values-prod.yaml; в dev одного хватает.
+    cluster:
+      enabled: false
+  container:
+    env:
+      GOMEMLIMIT: 1GiB
+    merge:
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi

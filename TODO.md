@@ -468,18 +468,73 @@
 
 ## Фаза 9. Helm chart
 
-- [ ] `deploy/helm/payload-service/Chart.yaml` + зависимости (postgresql, minio, nats)
-- [ ] `values.yaml` (dev) и `values-prod.yaml`
-- [ ] Deployments для api и worker: probes, resources, securityContext (`runAsNonRoot`, `readOnlyRootFilesystem`, `drop: [ALL]`), `RollingUpdate maxUnavailable: 0`, `terminationGracePeriodSeconds: 60`, `topologySpreadConstraints`
-- [ ] Service, Ingress, ConfigMap, Secret
-- [ ] HPA для api (2–10) и worker (2–20) по CPU 70% / Memory 80% + `behavior` (быстрый scaleUp, медленный scaleDown)
-- [ ] PodDisruptionBudget `minAvailable: 1`
-- [ ] `migration-job.yaml` — Helm hook `pre-install,pre-upgrade` с `hook-delete-policy`
-- [ ] `ServiceMonitor` для Prometheus Operator
-- [ ] `NetworkPolicy` (опционально)
-- [ ] `helm lint` и `helm template` — без ошибок; проверить установку в kind/minikube
+- [x] `deploy/helm/payload-service/Chart.yaml` + зависимости (postgresql, minio, nats)
+      (все три под `condition: *.enabled`: включены в dev, выключены в prod;
+      nats — официальный чарт nats-io, bitnami-образы переведены на
+      `bitnamilegacy/*` — `docs/adr/0021-*`)
+- [x] `values.yaml` (dev) и `values-prod.yaml`
+- [x] Deployments для api и worker: probes, resources, securityContext (`runAsNonRoot`, `readOnlyRootFilesystem`, `drop: [ALL]`), `RollingUpdate maxUnavailable: 0`, `terminationGracePeriodSeconds: 60`, `topologySpreadConstraints`
+      (плюс `startupProbe`, `emptyDir` на `/tmp` под read-only корень и
+      `checksum/config` — иначе правка ConfigMap не доезжает до процессов)
+- [x] Service, Ingress, ConfigMap, Secret
+      (Secret — с поддержкой `secrets.existingSecret`: в prod чарт не хранит
+      ни одного пароля; ingress с `proxy-body-size: 0`, иначе аплоад режет
+      контроллер вместо нашего 413)
+- [x] HPA для api (2–10) и worker (2–20) по CPU 70% / Memory 80% + `behavior` (быстрый scaleUp, медленный scaleDown)
+- [x] PodDisruptionBudget `minAvailable: 1`
+- [x] `migration-job.yaml` — Helm hook `pre-install,pre-upgrade` с `hook-delete-policy`
+      (переключатель `migration.hook`: в prod — хук, в dev — обычный Job с
+      initContainer, иначе установка с subchart'ом БД встаёт насмерть;
+      SQL запечён в образ `prod-migrate` — `docs/adr/0021-*`)
+- [x] `ServiceMonitor` для Prometheus Operator
+      (выключен в dev: без CRD оператора установка падает)
+- [x] `NetworkPolicy` (опционально)
+      (шаблон есть, по умолчанию выключен)
+- [x] `helm lint` и `helm template` — без ошибок
+- [ ] Проверить установку в kind/minikube — **не выполнялось**: ни kind, ни
+      minikube в окружении нет, ставить их не стали. Проверка ограничена
+      `make helm-lint` и `make helm-template` на обоих values-файлах
 
 **Готово когда:** `helm install` поднимает рабочий сервис, `kubectl scale` увеличивает throughput.
+
+> ⚠️ **ФАЗА ЗАВЕРШЕНА ЧАСТИЧНО** (14.08.2026). Чарт написан целиком,
+> `make lint` → 0 issues, `make test -race` зелёный, `make helm-lint` и
+> `make helm-template` чисты на **обоих** values-файлах. Критерий фазы
+> (`helm install` в живом кластере, `kubectl scale`) **не проверялся** —
+> кластера в окружении нет, и по решению по ходу работы его не поднимали.
+>
+> Что даёт `helm template` на значениях по умолчанию: 42 манифеста —
+> api и worker (по 2 реплики, HPA 2–10 и 2–20, PDB, ServiceAccount без
+> токена), ConfigMap со всеми переменными раздела 13, Secret, Ingress,
+> миграционный Job и мок WireMock, плюс subchart'ы PostgreSQL 16.4, MinIO и
+> NATS с JetStream. На `values-prod.yaml` — 14 манифестов без
+> инфраструктуры, с `existingSecret`, ServiceMonitor'ами и TLS.
+>
+> Решения фазы, вынесенные в
+> `docs/adr/0021-helm-chart-layout-and-dependencies.md`:
+> - **subchart'ы под условием**, выключены в prod;
+> - **образы Bitnami переведены на `bitnamilegacy/*`**: свежие чарты тянут
+>   `tag: latest` (PostgreSQL 18 вместо требуемых 16), а образы прежних
+>   версий из публичного `bitnami/*` удалены — проверено
+>   `docker manifest inspect`;
+> - **данные едут в образах, а не в ConfigMap**: `.Files` чарта не выходит
+>   за его каталог, поэтому появились стадии `prod-migrate` (migrate + SQL)
+>   и `prod-wiremock` (мок + маппинги); `.dockerignore` пропускает в
+>   контекст только `deploy/wiremock/mappings`;
+> - **`migration.hook`** — два режима Job'а, потому что хуки идут раньше
+>   subchart'ов, Secret'а и ServiceAccount'а релиза.
+>
+> Поймано по ходу проверки рендером: `charts/*.tgz` в `.helmignore` прятал
+> от Helm скачанные зависимости; Job в хук-режиме ссылался на Secret и
+> ServiceAccount, которых на тот момент ещё не существует; веб-консоль MinIO
+> тянет собственный образ, который тоже пришлось переключить на legacy;
+> адрес subchart'а нужно вычислять его же правилом именования (`minio-app`
+> как имя релиза давало бы `minio-app-minio` вместо `minio-app`).
+>
+> `make docker-build` теперь собирает четыре образа: api и worker (40 MB),
+> migrate (65 MB), wiremock (279 MB). Новые цели Makefile: `helm-deps`,
+> `helm-template`; `helm-lint` наполнен. Архивы subchart'ов не коммитятся —
+> их восстанавливает `make helm-deps` по `Chart.lock`.
 
 ---
 

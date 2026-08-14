@@ -1,0 +1,58 @@
+{{ .Chart.Name }} {{ .Chart.Version }} установлен как релиз «{{ .Release.Name }}» в namespace {{ .Release.Namespace }}.
+
+Компоненты:
+  api      {{ if .Values.api.autoscaling.enabled }}HPA {{ .Values.api.autoscaling.minReplicas }}–{{ .Values.api.autoscaling.maxReplicas }}{{ else }}{{ .Values.api.replicaCount }} реплик{{ end }}
+  worker   {{ if .Values.worker.autoscaling.enabled }}HPA {{ .Values.worker.autoscaling.minReplicas }}–{{ .Values.worker.autoscaling.maxReplicas }}{{ else }}{{ .Values.worker.replicaCount }} реплик{{ end }}
+  postgres {{ if .Values.postgresql.enabled }}subchart в этом релизе{{ else }}внешний{{ end }}
+  minio    {{ if .Values.minio.enabled }}subchart в этом релизе{{ else }}внешний ({{ include "payload-service.s3Endpoint" . }}){{ end }}
+  nats     {{ if .Values.nats.enabled }}subchart в этом релизе{{ else }}внешний ({{ include "payload-service.natsURL" . }}){{ end }}
+  processor {{ if .Values.wiremock.enabled }}мок WireMock в этом релизе{{ else }}{{ include "payload-service.processorBaseURL" . }}{{ end }}
+
+1. Дождаться готовности:
+
+     kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "payload-service.fullname" . }}-api
+     kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "payload-service.fullname" . }}-worker
+
+2. Проверить релиз:
+
+     helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+3. Обратиться к API:
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+
+     curl http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}/healthz
+
+   (для локального кластера добавьте {{ .host }} в /etc/hosts на адрес ingress-контроллера)
+{{- end }}
+{{- else }}
+
+     kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "payload-service.fullname" . }}-api {{ .Values.api.service.port }}:{{ .Values.api.service.port }}
+     curl localhost:{{ .Values.api.service.port }}/healthz
+{{- end }}
+
+4. Создать задачу и забрать результат:
+
+     curl -X POST localhost:{{ .Values.api.service.port }}/api/v1/jobs \
+       -H 'Content-Type: application/json' \
+       -d '{"type":"text","text":"привет"}'
+     curl localhost:{{ .Values.api.service.port }}/api/v1/jobs/<job_id>
+
+5. Масштабирование воркеров (throughput растёт линейно):
+
+     kubectl -n {{ .Release.Namespace }} scale deploy/{{ include "payload-service.fullname" . }}-worker --replicas=5
+{{- if .Values.worker.autoscaling.enabled }}
+
+   Внимание: HPA включён и вернёт число реплик обратно. Для ручного
+   эксперимента выключите его: --set worker.autoscaling.enabled=false
+{{- end }}
+{{- if not .Values.serviceMonitor.enabled }}
+
+Метрики: ServiceMonitor выключен (нужен CRD Prometheus Operator).
+Включить — --set serviceMonitor.enabled=true или values-prod.yaml.
+{{- end }}
+{{- if and .Values.postgresql.enabled (eq .Values.config.app.env "dev") }}
+
+⚠ Это dev-конфигурация: PostgreSQL, MinIO и мок обработчика подняты внутри
+релиза, пароли взяты из values. Для боевого контура — values-prod.yaml.
+{{- end }}

@@ -1,0 +1,109 @@
+{{- /*
+Несекретная часть конфигурации обоих сервисов. Имена ключей — ровно те
+переменные окружения, которые читает internal/config (раздел 13 System
+Design): пакет config остаётся единственным местом, знающим о env.
+*/ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "payload-service.fullname" . }}-config
+  labels:
+    {{- include "payload-service.labels" . | nindent 4 }}
+data:
+  ## --- Общее ---
+  APP_ENV: {{ .Values.config.app.env | quote }}
+  LOG_LEVEL: {{ .Values.config.app.logLevel | quote }}
+
+  ## --- HTTP ---
+  HTTP_PORT: {{ .Values.api.service.port | quote }}
+  HTTP_READ_TIMEOUT: {{ .Values.config.http.readTimeout | quote }}
+  HTTP_WRITE_TIMEOUT: {{ .Values.config.http.writeTimeout | quote }}
+  SHUTDOWN_TIMEOUT: {{ .Values.config.http.shutdownTimeout | quote }}
+  SHUTDOWN_DELAY: {{ .Values.config.http.shutdownDelay | quote }}
+  READYZ_TIMEOUT: {{ .Values.config.http.readyzTimeout | quote }}
+  POLL_RETRY_AFTER: {{ .Values.config.http.pollRetryAfter | quote }}
+  PROBLEM_BASE_URL: {{ .Values.config.http.problemBaseURL | quote }}
+  TRUSTED_PROXIES: {{ .Values.config.http.trustedProxies | quote }}
+
+  ## --- CORS ---
+  CORS_ALLOWED_ORIGINS: {{ .Values.config.cors.allowedOrigins | quote }}
+  CORS_ALLOWED_METHODS: {{ .Values.config.cors.allowedMethods | quote }}
+  CORS_ALLOWED_HEADERS: {{ .Values.config.cors.allowedHeaders | quote }}
+  CORS_MAX_AGE: {{ .Values.config.cors.maxAge | quote }}
+
+  ## --- Лимиты ---
+  MAX_UPLOAD_BYTES: {{ .Values.config.limits.maxUploadBytes | quote }}
+  MAX_TEXT_BYTES: {{ .Values.config.limits.maxTextBytes | quote }}
+  ALLOWED_MIME_DOCUMENT: {{ .Values.config.limits.allowedMimeDocument | quote }}
+  ALLOWED_MIME_IMAGE: {{ .Values.config.limits.allowedMimeImage | quote }}
+  ALLOWED_MIME_VIDEO: {{ .Values.config.limits.allowedMimeVideo | quote }}
+  LIST_DEFAULT_LIMIT: {{ .Values.config.limits.listDefaultLimit | quote }}
+  LIST_MAX_LIMIT: {{ .Values.config.limits.listMaxLimit | quote }}
+
+  ## --- Rate limit (per IP, in-memory, per-pod) ---
+  RATE_LIMIT_RPS: {{ .Values.config.rateLimit.rps | quote }}
+  RATE_LIMIT_BURST: {{ .Values.config.rateLimit.burst | quote }}
+  RATE_LIMIT_CREATE_RPS: {{ .Values.config.rateLimit.createRPS | quote }}
+  RATE_LIMIT_CREATE_BURST: {{ .Values.config.rateLimit.createBurst | quote }}
+  RATE_LIMIT_IDLE_TTL: {{ .Values.config.rateLimit.idleTTL | quote }}
+
+  ## --- PostgreSQL (DSN — в Secret) ---
+  DB_MAX_OPEN_CONNS: {{ .Values.config.postgres.maxOpenConns | quote }}
+  DB_MAX_IDLE_CONNS: {{ .Values.config.postgres.maxIdleConns | quote }}
+  DB_CONN_MAX_LIFETIME: {{ .Values.config.postgres.connMaxLifetime | quote }}
+
+  ## --- MinIO / S3 (ключи — в Secret) ---
+  S3_ENDPOINT: {{ include "payload-service.s3Endpoint" . | quote }}
+  S3_BUCKET: {{ .Values.config.s3.bucket | quote }}
+  S3_USE_SSL: {{ .Values.config.s3.useSSL | quote }}
+  S3_REGION: {{ .Values.config.s3.region | quote }}
+  S3_PUBLIC_ENDPOINT: {{ .Values.config.s3.publicEndpoint | quote }}
+  S3_PRESIGN_TTL: {{ .Values.config.s3.presignTTL | quote }}
+  S3_PART_SIZE: {{ .Values.config.s3.partSize | quote }}
+
+  ## --- NATS JetStream ---
+  NATS_URL: {{ include "payload-service.natsURL" . | quote }}
+  NATS_STREAM: {{ .Values.config.nats.stream | quote }}
+  NATS_DLQ_STREAM: {{ .Values.config.nats.dlqStream | quote }}
+  NATS_CONSUMER: {{ .Values.config.nats.consumer | quote }}
+  NATS_ACK_WAIT: {{ .Values.config.nats.ackWait | quote }}
+  NATS_MAX_DELIVER: {{ .Values.config.nats.maxDeliver | quote }}
+  NATS_SUBJECT_PREFIX: {{ .Values.config.nats.subjectPrefix | quote }}
+  NATS_STREAM_REPLICAS: {{ .Values.config.nats.streamReplicas | quote }}
+  NATS_STREAM_MAX_AGE: {{ .Values.config.nats.streamMaxAge | quote }}
+  NATS_DLQ_MAX_AGE: {{ .Values.config.nats.dlqMaxAge | quote }}
+  NATS_DEDUP_WINDOW: {{ .Values.config.nats.dedupWindow | quote }}
+  NATS_MAX_ACK_PENDING: {{ .Values.config.nats.maxAckPending | quote }}
+  NATS_BACKOFF: {{ .Values.config.nats.backoff | quote }}
+  NATS_HEARTBEAT_INTERVAL: {{ .Values.config.nats.heartbeatInterval | quote }}
+  NATS_CONNECT_TIMEOUT: {{ .Values.config.nats.connectTimeout | quote }}
+  NATS_RECONNECT_WAIT: {{ .Values.config.nats.reconnectWait | quote }}
+
+  ## --- Worker ---
+  WORKER_CONCURRENCY: {{ .Values.config.worker.concurrency | quote }}
+  WORKER_FETCH_BATCH: {{ .Values.config.worker.fetchBatch | quote }}
+  WORKER_HTTP_PORT: {{ .Values.worker.service.port | quote }}
+  WORKER_DRAIN_TIMEOUT: {{ .Values.config.worker.drainTimeout | quote }}
+  QUEUE_DEPTH_INTERVAL: {{ .Values.config.worker.queueDepthInterval | quote }}
+
+  ## --- Внешний сервис обработки ---
+  PROCESSOR_BASE_URL: {{ include "payload-service.processorBaseURL" . | quote }}
+  PROCESSOR_TIMEOUT: {{ .Values.config.processor.timeout | quote }}
+  PROCESSOR_MAX_RESPONSE_BYTES: {{ .Values.config.processor.maxResponseBytes | quote }}
+  PROCESSOR_MAX_IDLE_CONNS_PER_HOST: {{ .Values.config.processor.maxIdleConnsPerHost | quote }}
+  MOCK_FAILURE_RATE: {{ .Values.config.processor.mockFailureRate | quote }}
+  MOCK_TIMEOUT_RATE: {{ .Values.config.processor.mockTimeoutRate | quote }}
+  MOCK_SLOW_RATE: {{ .Values.config.processor.mockSlowRate | quote }}
+  MOCK_REJECT_RATE: {{ .Values.config.processor.mockRejectRate | quote }}
+
+  ## --- OpenTelemetry ---
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.config.otel.endpoint | quote }}
+  OTEL_TRACES_SAMPLER: {{ .Values.config.otel.tracesSampler | quote }}
+  OTEL_TRACES_SAMPLER_ARG: {{ .Values.config.otel.tracesSamplerArg | quote }}
+{{- with .Values.config.extraEnv }}
+
+  ## --- config.extraEnv ---
+  {{- range $key, $value := . }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
+{{- end }}

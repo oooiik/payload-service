@@ -1,6 +1,11 @@
 # syntax=docker/dockerfile:1
 
+# Global build args: only those declared before the first FROM can be used in
+# a FROM line (inside a stage an ARG is stage-scoped and a later FROM sees it
+# as empty).
 ARG GO_VERSION=1.26
+ARG MIGRATE_VERSION=v4.19.1
+ARG WIREMOCK_VERSION=3.13.1
 
 FROM golang:${GO_VERSION}-alpine AS base
 RUN apk add --no-cache ca-certificates
@@ -57,3 +62,23 @@ COPY --from=builder /out/worker /worker
 USER nonroot:nonroot
 EXPOSE 8081
 ENTRYPOINT ["/worker"]
+
+# Migration image: the golang-migrate CLI with this repo's SQL baked in. The
+# Helm pre-install/pre-upgrade hook runs it as a Job, where mounting the SQL
+# from a ConfigMap is not an option — the chart lives in deploy/helm and
+# Helm's .Files never reach outside the chart directory (docs/adr/0021).
+# Same files, same image tag, same schema as `make migrate-up` in Compose.
+FROM migrate/migrate:${MIGRATE_VERSION} AS prod-migrate
+COPY migrations/*.sql /migrations/
+# Numeric, so a runAsNonRoot pod can start without resolving a user name.
+USER 65532:65532
+# No default CMD: the DSN is a secret and exec-form CMD does not expand
+# variables, so the caller (the Helm Job) always passes the full argument list.
+ENTRYPOINT ["migrate"]
+
+# Mock of the external processing service with its stubs baked in, for the
+# same reason as prod-migrate: the mappings live under deploy/, outside the
+# chart. Compose keeps bind-mounting them instead, so a stub edit still takes
+# effect on `make up` without a rebuild.
+FROM wiremock/wiremock:${WIREMOCK_VERSION} AS prod-wiremock
+COPY deploy/wiremock/mappings /home/wiremock/mappings

@@ -1,0 +1,117 @@
+{{- $component := "api" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "payload-service.fullname" . }}-api
+  labels:
+    {{- include "payload-service.componentLabels" (dict "ctx" . "component" $component) | nindent 4 }}
+spec:
+  {{- /* При включённом HPA поле replicas не задаётся: иначе каждый
+         helm upgrade возвращал бы число реплик к значению из values. */}}
+  {{- if not .Values.api.autoscaling.enabled }}
+  replicas: {{ .Values.api.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ .Values.api.updateStrategy.maxUnavailable }}
+      maxSurge: {{ .Values.api.updateStrategy.maxSurge }}
+  selector:
+    matchLabels:
+      {{- include "payload-service.componentSelectorLabels" (dict "ctx" . "component" $component) | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- /* Изменение конфига или секрета перекатывает поды: без этого
+               ConfigMap обновится, а процессы останутся со старым env. */}}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.api.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "payload-service.componentLabels" (dict "ctx" . "component" $component) | nindent 8 }}
+        {{- with .Values.api.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "payload-service.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
+      containers:
+        - name: api
+          image: {{ include "payload-service.image" (dict "ctx" . "image" .Values.api.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.api.service.port }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "payload-service.fullname" . }}-config
+          env:
+            {{- include "payload-service.commonEnv" (dict "ctx" . "serviceName" "payload-api") | nindent 12 }}
+            {{- range $key, $value := .Values.api.extraEnv }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- /* liveness смотрит только на живость процесса: /readyz зависит
+                 от PostgreSQL, MinIO и NATS, и перезапускать под из-за
+                 лежащей зависимости — верный способ усугубить аварию. */}}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            {{- omit .Values.api.livenessProbe "enabled" | toYaml | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            {{- omit .Values.api.readinessProbe "enabled" | toYaml | nindent 12 }}
+          {{- if .Values.api.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            {{- omit .Values.api.startupProbe "enabled" | toYaml | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          volumeMounts:
+            {{- /* Корень только для чтения, поэтому /tmp — отдельный
+                   emptyDir: туда пишет стандартная библиотека. */}}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.api.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range . }}
+        - {{ toYaml . | nindent 10 | trim }}
+          labelSelector:
+            matchLabels:
+              {{- include "payload-service.componentSelectorLabels" (dict "ctx" $ "component" $component) | nindent 14 }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.api.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
