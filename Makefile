@@ -67,20 +67,27 @@ test: ## unit-тесты
 test-integration: ## integration-тесты на реальных контейнерах (нужен docker)
 	go test ./... -race -tags integration -count=1
 
-# Пока в test/e2e нет ни одного теста, `go test` по этому шаблону завершается
-# ошибкой «matched no packages». Цель ведёт себя как остальные незаполненные
-# (smoke, helm-lint) — сообщает, в какой фазе появится, — и начинает реально
-# запускать тесты сама, как только первый из них будет добавлен.
-test-e2e: ## e2e-тесты через docker compose (появятся в фазе 10)
-	@if [ -z "$$(find test/e2e -name '*_test.go' -print -quit 2>/dev/null)" ]; then \
-		echo "test-e2e: появится в фазе 10 (test/e2e, тег e2e)"; \
-	else \
-		go test ./test/e2e/... -tags e2e -count=1 -timeout 15m; \
-	fi
+# Стек поднимают сами тесты: пакет test/e2e собирает контур из
+# docker-compose.yml + docker-compose.e2e.yml под своим именем проекта и на
+# своих портах, поэтому цель работает и на чистой машине, и рядом с уже
+# поднятым `make up` (docs/adr/0022). cache-dirs — по той же причине, что и у
+# `up`: контур собирает dev-образ с хостовыми Go-кэшами.
+test-e2e: cache-dirs ## e2e-тесты: 10 сценариев раздела 12 на своём compose-контуре
+	go test ./test/e2e/... -tags e2e -count=1 -timeout 30m -v
 
-coverage: ## покрытие по internal/
-	go test ./internal/... -coverprofile=coverage.out
-	go tool cover -func=coverage.out | tail -1
+# Порог 70% — из раздела 12 System Design. Тег integration и -coverpkg здесь
+# обязательны: без них в профиль не попадают ни тесты на реальных контейнерах,
+# ни код, который вызывается только из них.
+COVERAGE_MIN ?= 70
+
+coverage: ## покрытие по internal/ с проверкой порога (нужен docker)
+	go test ./... -tags integration -count=1 \
+		-coverpkg=./internal/... -coverprofile=coverage.out
+	@go tool cover -func=coverage.out | tail -1
+	@total=$$(go tool cover -func=coverage.out | tail -1 | awk '{print $$3}' | tr -d '%'); \
+	awk -v total="$$total" -v min="$(COVERAGE_MIN)" 'BEGIN { \
+		if (total + 0 < min + 0) { printf "coverage %.1f%% ниже порога %s%%\n", total, min; exit 1 } \
+		printf "coverage %.1f%% — порог %s%% пройден\n", total, min }'
 
 # --- линтер (через docker, версия образа в .env) ---
 

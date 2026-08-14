@@ -1,0 +1,91 @@
+# E2E-контур: overlay поверх docker-compose.yml, который поднимают сами тесты
+# (`make test-e2e`, пакет test/e2e, тег e2e — docs/adr/0022).
+#
+# Отличий от dev-контура ровно столько, сколько нужно, чтобы прогон был
+# детерминированным и коротким:
+#
+#   - мок отвечает без сбоев (все MOCK_*_RATE = 0), кроме двух сценариев
+#     раздела 12, которые сами включают нужный сбой переменными
+#     E2E_MOCK_FAILURE_RATE / E2E_MOCK_REJECT_RATE и пересоздают воркер;
+#   - таблица backoff укорочена: e2e проверяет механику «5 попыток → DLQ»,
+#     а не конкретные 5s/15s/60s/300s — их прогон на продовых значениях
+#     занимал бы 6.5 минуты на один сценарий;
+#   - лимит аплоада снижен до 2 MiB, чтобы сценарий «файл сверх лимита → 413»
+#     не гонял через сеть полгига;
+#   - rate limit поднят: polling статуса и десяток задач подряд не должны
+#     упираться в 429 (сценарий про 429 живёт в unit-тестах роутера);
+#   - поднимаются jaeger и otel-collector: последний сценарий раздела 12
+#     требует найти трейс запроса в Jaeger API.
+#
+# Имя проекта и порты хоста тесты задают сами (COMPOSE_PROJECT_NAME и HOST_*
+# в окружении процесса), поэтому e2e-стек не конфликтует с уже поднятым
+# `make up`.
+
+# Общее для api и worker: трейсы уходят в коллектор этого же контура,
+# лимиты и мок — детерминированные.
+x-e2e-app: &e2e-app
+  environment:
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    MAX_UPLOAD_BYTES: ${E2E_MAX_UPLOAD_BYTES:-2097152}
+    RATE_LIMIT_RPS: 200
+    RATE_LIMIT_BURST: 400
+    RATE_LIMIT_CREATE_RPS: 100
+    RATE_LIMIT_CREATE_BURST: 200
+    # Presigned URL подписывается на хостовый адрес MinIO этого контура —
+    # иначе редирект из GET /jobs/{id}/download ведёт на порт чужого стенда.
+    S3_PUBLIC_ENDPOINT: ${E2E_S3_PUBLIC_ENDPOINT:-localhost:19000}
+    # Ack-окно = первый элемент backoff (docs/adr/0011), поэтому heartbeat
+    # тоже укорочен: иначе конфиг не пройдёт валидацию на старте.
+    NATS_BACKOFF: ${E2E_NATS_BACKOFF:-2s,3s,5s,8s}
+    NATS_HEARTBEAT_INTERVAL: ${E2E_NATS_HEARTBEAT_INTERVAL:-500ms}
+    # Мок вызывает только воркер, но контур описывает себя целиком: значения
+    # из .env не должны просвечивать ни в одном из сервисов.
+    MOCK_FAILURE_RATE: 0
+    MOCK_TIMEOUT_RATE: 0
+    MOCK_SLOW_RATE: 0
+    MOCK_REJECT_RATE: 0
+
+services:
+  api:
+    <<: *e2e-app
+    depends_on:
+      otel-collector:
+        condition: service_started
+
+  worker:
+    environment:
+      # Тот же набор, что у api, плюс сценарии мока: переменные E2E_MOCK_*
+      # пусты в обычном прогоне и выставляются тестом, который пересоздаёт
+      # воркер под сбойный сценарий.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      MAX_UPLOAD_BYTES: ${E2E_MAX_UPLOAD_BYTES:-2097152}
+      S3_PUBLIC_ENDPOINT: ${E2E_S3_PUBLIC_ENDPOINT:-localhost:19000}
+      NATS_BACKOFF: ${E2E_NATS_BACKOFF:-2s,3s,5s,8s}
+      NATS_HEARTBEAT_INTERVAL: ${E2E_NATS_HEARTBEAT_INTERVAL:-500ms}
+      MOCK_FAILURE_RATE: ${E2E_MOCK_FAILURE_RATE:-0}
+      MOCK_TIMEOUT_RATE: ${E2E_MOCK_TIMEOUT_RATE:-0}
+      MOCK_SLOW_RATE: ${E2E_MOCK_SLOW_RATE:-0}
+      MOCK_REJECT_RATE: ${E2E_MOCK_REJECT_RATE:-0}
+    depends_on:
+      otel-collector:
+        condition: service_started
+    # Сценарий «воркер убит в середине обработки» перезапускает контейнер, и
+    # ждать 60s штатного окна остановки в тесте незачем: убивают его сразу
+    # SIGKILL'ом, а мягкая остановка проверена в фазах 6 и 8.
+    stop_grace_period: 10s
+
+  # --- Наблюдаемость: ровно столько, сколько нужно последнему сценарию ---
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:${OTEL_COLLECTOR_VERSION:-0.144.0}
+    command: ["--config=/etc/otelcol/config.yaml"]
+    depends_on:
+      jaeger:
+        condition: service_started
+    volumes:
+      - ./deploy/observability/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+
+  jaeger:
+    image: jaegertracing/jaeger:${JAEGER_VERSION:-2.14.0}
+    ports:
+      - "${HOST_JAEGER_PORT:-16686}:16686"
