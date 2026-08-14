@@ -1,0 +1,1120 @@
+openapi: 3.1.0
+
+info:
+  title: Payload Processing Service API
+  version: 1.0.0
+  summary: Приём payload'ов на асинхронную обработку и получение результата через polling.
+  description: |
+    REST API сервиса асинхронной обработки payload'ов.
+
+    Клиент отправляет текст или файл (документ, изображение, видео), сервис
+    кладёт файл в объектное хранилище, создаёт задачу и ставит её в очередь.
+    Ответ возвращается сразу — `202 Accepted` с идентификатором задачи, — а
+    результат клиент забирает **опросом** `GET /api/v1/jobs/{id}`. Webhook'ов,
+    WebSocket и SSE в API нет намеренно (ADR-0005).
+
+    ## Аутентификация
+
+    Не реализована в рамках задачи (ADR-0009). Вместо неё — rate limiting по
+    IP-адресу клиента.
+
+    ## Ошибки
+
+    Любая ошибка возвращается документом **RFC 9457 Problem Details** с
+    media type `application/problem+json`. В каждом таком ответе есть
+    `trace_id` — и в теле, и в заголовке `X-Trace-Id`. По нему запрос
+    находится в Jaeger и в Loki, поэтому при обращении в поддержку достаточно
+    процитировать его.
+
+    ## Идемпотентность
+
+    `POST /api/v1/jobs` принимает заголовок `Idempotency-Key`. Повтор с тем же
+    значением не создаёт вторую задачу: возвращается уже существующая со
+    статусом `200 OK` вместо `202 Accepted`.
+
+    ## Ограничение частоты запросов
+
+    Token bucket по IP: общий лимит на все эндпоинты `/api/v1` и отдельный,
+    более строгий, — на `POST /api/v1/jobs` и `POST /api/v1/jobs/{id}/retry`.
+    Лимитер живёт в памяти процесса, поэтому при N репликах эффективный лимит
+    равен N × RPS (ADR-0007).
+  license:
+    name: MIT
+    identifier: MIT
+  contact:
+    name: Payload Processing Service
+    url: https://github.com/oooiik/payload-service
+
+externalDocs:
+  description: System Design — полная спецификация сервиса
+  url: https://github.com/oooiik/payload-service/blob/main/SYSTEM_DESIGN.md
+
+servers:
+  - url: http://localhost:8080
+    description: Локальный стенд (`make up` — dev-контур, `make up-prod` — за nginx)
+  - url: http://localhost:8081
+    description: Служебный порт воркера — только `/healthz`, `/readyz`, `/metrics`
+
+tags:
+  - name: jobs
+    description: |
+      Создание задач, чтение статуса и результата, скачивание исходного файла
+      и ручной перезапуск.
+  - name: operations
+    description: |
+      Служебные эндпоинты вне `/api/v1`: probes и метрики. Не ограничиваются
+      rate limiter'ом — проверка живости и скрейп не должны страдать от
+      клиентского трафика.
+
+paths:
+  /api/v1/jobs:
+    post:
+      tags: [jobs]
+      operationId: createJob
+      summary: Создать задачу
+      description: |
+        Принимает payload в одном из двух представлений:
+
+        - `application/json` — **только текст**;
+        - `multipart/form-data` — файл в поле `file` и необязательный текст в
+          поле `text`. Поле `text` может идти как до файла, так и после него.
+
+        Тело читается потоково: файл уходит в объектное хранилище по мере
+        чтения и **никогда не буферизуется целиком** — ни в памяти, ни во
+        временном файле.
+
+        **Тип payload определяется по magic bytes** (первые 512 байт), а не по
+        расширению файла и не по доверию заголовку `Content-Type` части. Если
+        байты противоречат заявленному типу — `422`. Если ни байты, ни
+        заявленный тип не попадают в whitelist — `415`.
+
+        Имя объекта в хранилище генерирует сервер (UUID); исходное имя файла
+        сохраняется отдельным полем и в путь не попадает.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateJobRequest'
+            examples:
+              text:
+                summary: Текстовый payload
+                value:
+                  text: Текст для обработки
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/CreateJobMultipart'
+            encoding:
+              file:
+                contentType: application/pdf, image/jpeg, image/png, image/webp, image/gif, video/mp4, video/quicktime, video/webm, text/plain, application/msword
+              text:
+                contentType: text/plain
+      responses:
+        '202':
+          description: |
+            Задача принята и поставлена в очередь. Результат забирается опросом
+            `GET /api/v1/jobs/{id}`.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedJob'
+              examples:
+                accepted:
+                  $ref: '#/components/examples/AcceptedJobExample'
+        '200':
+          description: |
+            Повтор запроса с уже использованным `Idempotency-Key`. Новая задача
+            не создана — возвращается существующая.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedJob'
+              examples:
+                replay:
+                  $ref: '#/components/examples/AcceptedJobExample'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/NotEnqueued'
+
+    get:
+      tags: [jobs]
+      operationId: listJobs
+      summary: Список задач
+      description: |
+        Курсорная пагинация по `(created_at, id)`, новые задачи первыми.
+        Курсор непрозрачен: его нельзя собрать вручную — только передать
+        обратно значение `next_cursor` из предыдущей страницы. Когда
+        `next_cursor` равен `null`, список исчерпан.
+      parameters:
+        - $ref: '#/components/parameters/FilterStatus'
+        - $ref: '#/components/parameters/FilterType'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Одна страница списка задач.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobList'
+              examples:
+                page:
+                  summary: Страница из одной задачи
+                  value:
+                    items:
+                      - id: 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                        type: image
+                        status: succeeded
+                        attempts: 1
+                        file:
+                          original_filename: photo.jpg
+                          content_type: image/jpeg
+                          size_bytes: 204800
+                          checksum_sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+                        result:
+                          labels: [car, indoor]
+                          width: 901
+                          height: 932
+                          confidence: 0.94
+                        created_at: '2026-08-14T10:00:00Z'
+                        updated_at: '2026-08-14T10:00:03Z'
+                        started_at: '2026-08-14T10:00:01Z'
+                        finished_at: '2026-08-14T10:00:03Z'
+                        links:
+                          self: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                          download: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74/download
+                    next_cursor: MjAyNi0wOC0xNFQxMDowMDowMFp8MDE4ZjRhMmUtN2MzZC00YjFhLTlmNjUtMmQwYzhlNWExYjc0
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/jobs/{id}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      tags: [jobs]
+      operationId: getJob
+      summary: Статус и результат задачи
+      description: |
+        Пока задача не завершена, `result` равен `null`, а ответ содержит
+        заголовок `Retry-After` — через сколько секунд имеет смысл спросить
+        снова (`POLL_RETRY_AFTER`, по умолчанию 2).
+
+        Для `failed` и `dead_letter` добавляется поле `error` с причиной
+        последней неудачной попытки.
+      responses:
+        '200':
+          description: Текущее состояние задачи.
+          headers:
+            Retry-After:
+              description: |
+                Через сколько секунд повторить опрос. Присутствует только для
+                незавершённой задачи (`queued`, `processing`).
+              required: false
+              schema:
+                type: integer
+                minimum: 1
+                examples: [2]
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+              examples:
+                succeeded:
+                  summary: Успешно обработанное изображение
+                  value:
+                    id: 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                    type: image
+                    status: succeeded
+                    attempts: 1
+                    file:
+                      original_filename: photo.jpg
+                      content_type: image/jpeg
+                      size_bytes: 204800
+                      checksum_sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+                    result:
+                      labels: [car, indoor]
+                      width: 901
+                      height: 932
+                      confidence: 0.94
+                    created_at: '2026-08-14T10:00:00Z'
+                    updated_at: '2026-08-14T10:00:03Z'
+                    started_at: '2026-08-14T10:00:01Z'
+                    finished_at: '2026-08-14T10:00:03Z'
+                    links:
+                      self: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                      download: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74/download
+                queued:
+                  summary: Задача ещё в очереди — result пуст, отдан Retry-After
+                  value:
+                    id: 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                    type: text
+                    status: queued
+                    attempts: 0
+                    result: null
+                    created_at: '2026-08-14T10:00:00Z'
+                    updated_at: '2026-08-14T10:00:00Z'
+                    links:
+                      self: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                dead_letter:
+                  summary: Задача исчерпала попытки и ушла в DLQ
+                  value:
+                    id: 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                    type: document
+                    status: dead_letter
+                    attempts: 5
+                    result: null
+                    error: 'processor: unexpected status 503'
+                    created_at: '2026-08-14T10:00:00Z'
+                    updated_at: '2026-08-14T10:06:20Z'
+                    started_at: '2026-08-14T10:00:01Z'
+                    finished_at: '2026-08-14T10:06:20Z'
+                    links:
+                      self: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                      download: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74/download
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/jobs/{id}/download:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      tags: [jobs]
+      operationId: downloadJobPayload
+      summary: Скачать исходный файл задачи
+      description: |
+        Отвечает `302 Found` с presigned URL объектного хранилища в заголовке
+        `Location`. Ссылка живёт `S3_PRESIGN_TTL` (по умолчанию 15 минут) и
+        подписана на публичный адрес хранилища (`S3_PUBLIC_ENDPOINT`), поэтому
+        открывается и снаружи docker-сети.
+
+        Задача без файла (текстовый payload) отвечает `404` — скачивать нечего.
+
+        Утилите `curl` нужен флаг `-L`, чтобы пройти по редиректу.
+      responses:
+        '302':
+          description: Редирект на presigned URL файла.
+          headers:
+            Location:
+              description: Presigned URL объекта в хранилище, действителен ограниченное время.
+              required: true
+              schema:
+                type: string
+                format: uri
+                examples:
+                  - http://localhost:9000/payloads/payloads/2026/08/14/018f4a2e.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=REDACTED
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/jobs/{id}/retry:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      tags: [jobs]
+      operationId: retryJob
+      summary: Перезапустить задачу вручную
+      description: |
+        Возвращает в очередь задачу, завершившуюся в `failed` или
+        `dead_letter`. Payload остаётся прежним — повторно загружать файл не
+        нужно.
+
+        Задача в любом другом статусе (`queued`, `processing`, `succeeded`)
+        отвечает `409 Conflict`: перезапускать нечего или задача ещё в работе.
+      responses:
+        '202':
+          description: Задача снова поставлена в очередь.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedJob'
+              examples:
+                requeued:
+                  summary: Задача возвращена в очередь
+                  value:
+                    id: 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                    type: document
+                    status: queued
+                    created_at: '2026-08-14T10:00:00Z'
+                    links:
+                      self: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                      download: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74/download
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/NotEnqueued'
+
+  /healthz:
+    get:
+      tags: [operations]
+      operationId: healthz
+      summary: Liveness probe
+      description: |
+        Отвечает `200`, пока процесс жив. Внешние зависимости **не
+        проверяются** намеренно: недоступность БД не должна приводить к
+        рестарту исправного пода.
+
+        Отдаётся обоими сервисами: api на `HTTP_PORT`, воркер — на
+        `WORKER_HTTP_PORT`.
+      responses:
+        '200':
+          description: Процесс жив.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              examples:
+                ok:
+                  value:
+                    status: ok
+
+  /readyz:
+    get:
+      tags: [operations]
+      operationId: readyz
+      summary: Readiness probe
+      description: |
+        Параллельно проверяет PostgreSQL, MinIO и NATS под общим таймаутом
+        `READYZ_TIMEOUT` (по умолчанию 2s) и отчитывается по каждой
+        зависимости отдельно.
+
+        После получения `SIGTERM` отвечает `503` со `status: shutting_down`,
+        продолжая обслуживать запросы, — это выводит под из балансировщика до
+        того, как он перестанет принимать соединения.
+      responses:
+        '200':
+          description: Все зависимости доступны.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Readiness'
+              examples:
+                ready:
+                  value:
+                    status: ok
+                    checks:
+                      postgres: { status: ok, duration_ms: 1 }
+                      objectstore: { status: ok, duration_ms: 4 }
+                      nats: { status: ok, duration_ms: 0 }
+        '503':
+          description: Сервис не готов принимать трафик.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Readiness'
+              examples:
+                dependency_down:
+                  summary: Отказала одна из зависимостей
+                  value:
+                    status: error
+                    checks:
+                      postgres: { status: error, error: 'dial tcp: connection refused', duration_ms: 2000 }
+                      objectstore: { status: ok, duration_ms: 3 }
+                      nats: { status: ok, duration_ms: 0 }
+                draining:
+                  summary: Идёт graceful shutdown
+                  value:
+                    status: shutting_down
+
+  /metrics:
+    get:
+      tags: [operations]
+      operationId: metrics
+      summary: Метрики в формате Prometheus
+      description: |
+        Экспозиция для Prometheus. Метрики собираются скрейпом с самих
+        сервисов, а не отправляются через OTel Collector (ADR-0016), поэтому
+        снимать их нужно с **каждой** реплики api и воркера.
+      responses:
+        '200':
+          description: Текстовая экспозиция Prometheus.
+          content:
+            text/plain:
+              schema:
+                type: string
+              examples:
+                sample:
+                  value: |
+                    # HELP jobs_created_total Number of accepted jobs.
+                    # TYPE jobs_created_total counter
+                    jobs_created_total{type="image"} 3
+
+components:
+  parameters:
+    JobId:
+      name: id
+      in: path
+      required: true
+      description: Идентификатор задачи (UUID), выданный при создании.
+      schema:
+        type: string
+        format: uuid
+      example: 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Ключ дедупликации клиентских повторов, до 255 символов. Повторный
+        запрос с тем же значением возвращает уже созданную задачу и `200`
+        вместо `202`.
+      schema:
+        type: string
+        maxLength: 255
+      example: 9f1c2f7e-4c34-4c1e-9a1f-1f2f0b6c7d81
+
+    FilterStatus:
+      name: status
+      in: query
+      required: false
+      description: Оставить в выдаче только задачи в указанном статусе.
+      schema:
+        $ref: '#/components/schemas/JobStatus'
+
+    FilterType:
+      name: type
+      in: query
+      required: false
+      description: Оставить в выдаче только задачи указанного типа payload.
+      schema:
+        $ref: '#/components/schemas/PayloadType'
+
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: |
+        Размер страницы. По умолчанию `LIST_DEFAULT_LIMIT` (20). Значение выше
+        `LIST_MAX_LIMIT` (100) не отвергается, а урезается до максимума.
+      schema:
+        type: integer
+        minimum: 1
+        default: 20
+      example: 20
+
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: |
+        Непрозрачный курсор — значение `next_cursor` предыдущей страницы.
+        Собирать его вручную нельзя: формат может измениться.
+      schema:
+        type: string
+      example: MjAyNi0wOC0xNFQxMDowMDowMFp8MDE4ZjRhMmUtN2MzZC00YjFhLTlmNjUtMmQwYzhlNWExYjc0
+
+  headers:
+    XRequestId:
+      description: Идентификатор запроса, присвоенный сервисом или взятый из запроса клиента.
+      required: false
+      schema:
+        type: string
+      example: 7c6f1a94-8f4e-4a3a-9a8e-6d2a1b0c3e5f
+
+    XTraceId:
+      description: |
+        Трейс, в котором обслуживался запрос. Присутствует в **каждом** ответе
+        об ошибке; по нему запрос находится в Jaeger и в Loki.
+      required: true
+      schema:
+        type: string
+      example: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    RetryAfterSeconds:
+      description: Через сколько секунд повторить запрос.
+      required: false
+      schema:
+        type: integer
+        minimum: 0
+      example: 1
+
+    RateLimitLimit:
+      description: |
+        Ёмкость бакета (burst) для этого клиента: `RATE_LIMIT_BURST` для
+        обычных запросов, `RATE_LIMIT_CREATE_BURST` для создания задач.
+      required: false
+      schema:
+        type: integer
+      example: 5
+
+    RateLimitRemaining:
+      description: Сколько запросов ещё можно сделать в текущем окне.
+      required: false
+      schema:
+        type: integer
+      example: 0
+
+    RateLimitReset:
+      description: Через сколько секунд бакет пополнится.
+      required: false
+      schema:
+        type: integer
+      example: 1
+
+  schemas:
+    PayloadType:
+      type: string
+      description: |
+        Группа payload'а. Для файла определяется по magic bytes, а не по
+        расширению или заявленному `Content-Type`.
+      enum: [text, document, image, video]
+      examples: [image]
+
+    JobStatus:
+      type: string
+      description: |
+        Состояние задачи.
+
+        - `queued` — принята, ждёт воркера;
+        - `processing` — воркер обрабатывает её прямо сейчас;
+        - `succeeded` — обработана, `result` заполнен;
+        - `failed` — non-retryable отказ, повторов не будет;
+        - `dead_letter` — исчерпаны все попытки, сообщение отправлено в DLQ.
+
+        `failed` и `dead_letter` перезапускаются вручную через
+        `POST /api/v1/jobs/{id}/retry`.
+      enum: [queued, processing, succeeded, failed, dead_letter]
+      examples: [succeeded]
+
+    CreateJobRequest:
+      type: object
+      description: Текстовый payload — вариант `application/json`.
+      properties:
+        text:
+          type: string
+          description: Текст для обработки, не длиннее `MAX_TEXT_BYTES` (1 MiB).
+          maxLength: 1048576
+          examples: ['Текст для обработки']
+      required: [text]
+      additionalProperties: false
+
+    CreateJobMultipart:
+      type: object
+      description: |
+        Файловый payload — вариант `multipart/form-data`. Неизвестные поля
+        формы игнорируются, чтобы добавление поля на стороне клиента не ломало
+        уже работающий сервер.
+      properties:
+        file:
+          type: string
+          format: binary
+          description: |
+            Файл, не больше `MAX_UPLOAD_BYTES` (512 MiB). Допустимые типы
+            задаются whitelist'ами `ALLOWED_MIME_DOCUMENT`,
+            `ALLOWED_MIME_IMAGE`, `ALLOWED_MIME_VIDEO`.
+        text:
+          type: string
+          description: |
+            Необязательный текстовый контекст к файлу, не длиннее
+            `MAX_TEXT_BYTES`. Может идти в теле как до части `file`, так и
+            после неё.
+          maxLength: 1048576
+      additionalProperties: true
+
+    JobFile:
+      type: object
+      description: Метаданные сохранённого файла. Отсутствует у текстовой задачи.
+      properties:
+        original_filename:
+          type: string
+          description: |
+            Имя файла, как его прислал клиент. Хранится только для показа и
+            никогда не участвует в формировании пути в хранилище.
+          examples: [photo.jpg]
+        content_type:
+          type: string
+          description: Фактический тип содержимого, определённый сервером.
+          examples: [image/jpeg]
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Размер сохранённого объекта в байтах.
+          examples: [204800]
+        checksum_sha256:
+          type: string
+          pattern: '^[a-f0-9]{64}$'
+          description: SHA-256 содержимого, посчитанный на лету во время загрузки.
+          examples: [e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855]
+      required: [original_filename, content_type, size_bytes, checksum_sha256]
+
+    JobLinks:
+      type: object
+      description: Ссылки, относящиеся к задаче.
+      properties:
+        self:
+          type: string
+          description: Адрес самой задачи.
+          examples: [/api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74]
+        download:
+          type: string
+          description: Адрес скачивания файла. Есть только у задачи с файлом.
+          examples: [/api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74/download]
+      required: [self]
+
+    AcceptedJob:
+      type: object
+      description: Ответ на создание задачи или на ручной перезапуск.
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Идентификатор задачи.
+        type:
+          $ref: '#/components/schemas/PayloadType'
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        created_at:
+          type: string
+          format: date-time
+          description: Момент создания задачи.
+        links:
+          $ref: '#/components/schemas/JobLinks'
+      required: [id, type, status, created_at, links]
+
+    Job:
+      type: object
+      description: Полное представление задачи.
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          $ref: '#/components/schemas/PayloadType'
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        attempts:
+          type: integer
+          minimum: 0
+          description: Сколько раз воркер брал задачу в работу.
+          examples: [1]
+        file:
+          $ref: '#/components/schemas/JobFile'
+        result:
+          description: |
+            Результат внешнего сервиса обработки — произвольный JSON-документ,
+            он хранится и возвращается как есть, потому что его форма зависит
+            от типа payload. Равен `null`, пока задача не завершилась успешно.
+          examples:
+            - labels: [car, indoor]
+              width: 901
+              height: 932
+              confidence: 0.94
+            - sentiment: positive
+              tokens: 165
+              language: ru
+        error:
+          type: string
+          description: |
+            Причина отказа. Присутствует только у задачи в статусе `failed`
+            или `dead_letter`: `last_error` заполняется и после попытки,
+            которая позже завершилась успешно, и показывать её как ошибку
+            задачи было бы неверно.
+          examples: ['processor: unexpected status 503']
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+          description: Когда воркер впервые взял задачу в работу.
+        finished_at:
+          type: string
+          format: date-time
+          description: Когда задача пришла в терминальный статус.
+        links:
+          $ref: '#/components/schemas/JobLinks'
+      required: [id, type, status, attempts, result, created_at, updated_at, links]
+
+    JobList:
+      type: object
+      description: Одна страница списка задач.
+      properties:
+        items:
+          type: array
+          description: Задачи страницы, новые первыми.
+          items:
+            $ref: '#/components/schemas/Job'
+        next_cursor:
+          type: [string, 'null']
+          description: |
+            Курсор следующей страницы. `null` означает, что список исчерпан.
+          examples: [MjAyNi0wOC0xNFQxMDowMDowMFp8MDE4ZjRhMmUtN2MzZC00YjFhLTlmNjUtMmQwYzhlNWExYjc0]
+      required: [items, next_cursor]
+
+    Problem:
+      type: object
+      description: |
+        Документ RFC 9457 Problem Details. Расширен полем `trace_id`:
+        спецификация допускает расширения, а это единственное поле, которое
+        связывает видимую клиенту ошибку с трейсом, её породившим.
+      properties:
+        type:
+          type: string
+          format: uri
+          description: |
+            URI типа ошибки: `PROBLEM_BASE_URL` плюс стабильный слаг.
+            Ветвиться в коде клиента следует именно по нему, а не по
+            человекочитаемым `title` и `detail`.
+          examples: [https://docs.example.com/errors/payload-too-large]
+        title:
+          type: string
+          description: Краткое название ошибки.
+          examples: [Request Entity Too Large]
+        status:
+          type: integer
+          description: HTTP-код ответа, продублированный в теле.
+          examples: [413]
+        detail:
+          type: string
+          description: |
+            Объяснение конкретного случая. Для ошибок класса 5xx текст
+            обобщён намеренно: сообщение внутренней ошибки может содержать
+            DSN, имя бакета и цепочку внутренних обёрток.
+          examples: ['text field exceeds the limit of 1048576 bytes']
+        instance:
+          type: string
+          description: Путь запроса, на котором возникла ошибка.
+          examples: [/api/v1/jobs]
+        trace_id:
+          type: string
+          description: |
+            Трейс запроса. Дублируется заголовком `X-Trace-Id`; по нему ошибка
+            находится в Jaeger и в Loki.
+          examples: [4bf92f3577b34da6a3ce929d0e0e4736]
+      required: [type, title, status]
+
+    Health:
+      type: object
+      description: Ответ liveness probe.
+      properties:
+        status:
+          type: string
+          enum: [ok]
+      required: [status]
+
+    Readiness:
+      type: object
+      description: Ответ readiness probe с детализацией по зависимостям.
+      properties:
+        status:
+          type: string
+          description: Итог проверки. `shutting_down` — идёт graceful shutdown.
+          enum: [ok, error, shutting_down]
+        checks:
+          type: object
+          description: |
+            Результат по каждой зависимости: `postgres`, `objectstore`, `nats`.
+          additionalProperties:
+            $ref: '#/components/schemas/ReadinessCheck'
+      required: [status]
+
+    ReadinessCheck:
+      type: object
+      description: Вердикт по одной зависимости.
+      properties:
+        status:
+          type: string
+          enum: [ok, error]
+        error:
+          type: string
+          description: Текст ошибки, если зависимость недоступна.
+        duration_ms:
+          type: integer
+          minimum: 0
+          description: Сколько заняла проверка.
+      required: [status, duration_ms]
+
+  examples:
+    AcceptedJobExample:
+      summary: Принятая задача
+      value:
+        id: 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+        type: image
+        status: queued
+        created_at: '2026-08-14T10:00:00Z'
+        links:
+          self: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+          download: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74/download
+
+  responses:
+    BadRequest:
+      description: |
+        Запрос некорректен: пустой payload, невалидный JSON, нечитаемое тело
+        multipart, неизвестный статус или тип в фильтре, испорченный курсор,
+        нераспознаваемый идентификатор задачи, слишком длинный
+        `Idempotency-Key`.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            empty_payload:
+              summary: Ни текста, ни файла
+              value:
+                type: https://docs.example.com/errors/validation-error
+                title: Bad Request
+                status: 400
+                detail: 'service: request carries neither text nor a file: invalid request'
+                instance: /api/v1/jobs
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    NotFound:
+      description: |
+        Задачи с таким идентификатором нет — либо у неё нет файла, а запрошено
+        скачивание.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            not_found:
+              value:
+                type: https://docs.example.com/errors/job-not-found
+                title: Not Found
+                status: 404
+                detail: 'postgres: get job 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74: job not found'
+                instance: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    MethodNotAllowed:
+      description: Метод не поддерживается на этом пути.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            wrong_method:
+              value:
+                type: https://docs.example.com/errors/validation-error
+                title: Method Not Allowed
+                status: 405
+                detail: DELETE is not allowed on /api/v1/jobs
+                instance: /api/v1/jobs
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    Conflict:
+      description: |
+        Задача находится в статусе, из которого запрошенный переход
+        невозможен. Перезапустить можно только `failed` и `dead_letter`.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            not_retryable_state:
+              value:
+                type: https://docs.example.com/errors/conflicting-state
+                title: Conflict
+                status: 409
+                detail: 'postgres: job 018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74 cannot move succeeded -> queued: invalid status transition'
+                instance: /api/v1/jobs/018f4a2e-7c3d-4b1a-9f65-2d0c8e5a1b74/retry
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    PayloadTooLarge:
+      description: |
+        Payload превышает лимит: файл больше `MAX_UPLOAD_BYTES` или текст
+        больше `MAX_TEXT_BYTES`. Если клиент прислал `Content-Length`, отказ
+        приходит **до** чтения тела, не дожидаясь конца загрузки.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            too_large:
+              value:
+                type: https://docs.example.com/errors/payload-too-large
+                title: Request Entity Too Large
+                status: 413
+                detail: 'request body of 537919699 bytes exceeds the limit of 536870912: payload too large'
+                instance: /api/v1/jobs
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    UnsupportedMediaType:
+      description: |
+        Тип содержимого не поддерживается: `Content-Type` запроса не
+        `application/json` и не `multipart/form-data`, либо тип загружаемого
+        файла отсутствует во всех whitelist'ах.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            not_whitelisted:
+              summary: Байты не относятся ни к одной разрешённой группе
+              value:
+                type: https://docs.example.com/errors/unsupported-media-type
+                title: Unsupported Media Type
+                status: 415
+                detail: 'service: content type "application/zip" is not supported: unsupported media type'
+                instance: /api/v1/jobs
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    UnprocessableContent:
+      description: |
+        Заявленный `Content-Type` части противоречит фактическому содержимому
+        файла. Сервис не переинтерпретирует такой запрос молча: JPEG, присланный
+        как `video/mp4`, отвергается.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            mismatch:
+              value:
+                type: https://docs.example.com/errors/unprocessable-payload
+                title: Unprocessable Entity
+                status: 422
+                detail: 'service: declared "video/mp4" but the payload is "image/jpeg": declared media type contradicts payload: unsupported media type'
+                instance: /api/v1/jobs
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    TooManyRequests:
+      description: |
+        Превышен лимит запросов для IP клиента. Лимитер отдельно ограничивает
+        создание задач: аплоад стоит дороже чтения.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfterSeconds'
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/RateLimitLimit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/RateLimitRemaining'
+        X-RateLimit-Reset:
+          $ref: '#/components/headers/RateLimitReset'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            throttled:
+              value:
+                type: https://docs.example.com/errors/rate-limit-exceeded
+                title: Too Many Requests
+                status: 429
+                detail: rate limit exceeded, retry after the interval in the Retry-After header
+                instance: /api/v1/jobs
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    NotEnqueued:
+      description: |
+        Задача сохранена, но её сообщение не дошло до брокера. Задача помечена
+        `failed` с явной причиной и восстанавливается запросом
+        `POST /api/v1/jobs/{id}/retry` — повторно загружать файл не нужно.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            broker_down:
+              value:
+                type: https://docs.example.com/errors/service-unavailable
+                title: Service Unavailable
+                status: 503
+                detail: 'job stored but not enqueued: nats: no responders available for request'
+                instance: /api/v1/jobs
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736
+
+    InternalServerError:
+      description: |
+        Внутренняя ошибка. Клиенту сообщается только факт отказа: подробности
+        остаются в логах и в трейсе, найти их можно по `trace_id`.
+      headers:
+        X-Trace-Id:
+          $ref: '#/components/headers/XTraceId'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            internal:
+              value:
+                type: https://docs.example.com/errors/internal-error
+                title: Internal Server Error
+                status: 500
+                detail: The request could not be processed. Quote the trace id when reporting this.
+                instance: /api/v1/jobs
+                trace_id: 4bf92f3577b34da6a3ce929d0e0e4736

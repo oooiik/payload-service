@@ -182,5 +182,5 @@ helm-template: helm-deps ## отрендерить манифесты обоих
 	helm template $(HELM_RELEASE) $(HELM_CHART)
 	helm template $(HELM_RELEASE) $(HELM_CHART) -f $(HELM_CHART)/values-prod.yaml
 
-openapi-validate: ## валидация docs/openapi.yaml (фаза 11)
-	@echo "openapi-validate: появится в фазе 11 (docs/openapi.yaml)"
+openapi-validate: ## валидация docs/openapi.yaml (OpenAPI 3.1, redocly в контейнере)
+	$(COMPOSE_TOOLS) run --rm openapi

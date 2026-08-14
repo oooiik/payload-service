@@ -239,6 +239,22 @@ services:
     volumes:
       - ./migrations:/migrations
 
+  # `make openapi-validate`. Redocly понимает OpenAPI 3.1 целиком, в отличие
+  # от валидаторов на swagger-parser; набор правил — в .redocly.yaml.
+  openapi:
+    profiles:
+      - tools
+    image: redocly/cli:${REDOCLY_VERSION:-2.46.0}
+    working_dir: /spec
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      # без него CLI пишет в ~/.redocly, которого у чужого uid нет
+      HOME: /tmp
+      REDOCLY_TELEMETRY: "off"
+    volumes:
+      - .:/spec
+    command: ["lint", "docs/openapi.yaml"]
+
 networks:
   default:
     external: false

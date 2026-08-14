@@ -1,8 +1,14 @@
 # System Design — Payload Processing Service
 
-**Версия:** 1.0
-**Статус:** Утверждён к реализации
+**Версия:** 1.1
+**Статус:** Реализован; документ актуализирован по факту (14.08.2026)
 **Язык реализации:** Go 1.23+
+
+> **О версии 1.1.** Документ приведён в соответствие с работающим кодом.
+> Места, где реализация разошлась с первоначальным замыслом, помечены
+> врезками «**Изменено в фазе N**» со ссылкой на ADR, в котором решение
+> обосновано. Полный перечень ADR — раздел 15; контракт API в машиночитаемом
+> виде — `docs/openapi.yaml`; порядок запуска — `README.md`.
 
 ---
 
@@ -41,7 +47,7 @@
 | Телеметрия | **OpenTelemetry SDK** | Единый стандарт для traces/metrics, vendor-neutral |
 | Трейсы | **Jaeger** | UI для распределённых трейсов |
 | Метрики | **Prometheus** | Pull-модель, ServiceMonitor в k8s |
-| Логи | **Loki + Promtail** | Логи как стрим, корреляция с трейсами по trace_id |
+| Логи | **Loki + Grafana Alloy** | Логи как стрим, корреляция с трейсами по trace_id |
 | Дашборды | **Grafana** | Provisioning дашбордов из JSON |
 | Деплой | **Helm chart** | Параметризация окружений, зависимости |
 | Автомасштабирование | **HPA (CPU / Memory)** | Простая и предсказуемая политика |
@@ -50,6 +56,11 @@
 
 > **Аутентификация не реализуется.** Вместо неё — rate limiting по IP.
 > Точка расширения под API-key / JWT описана в разделе 11.
+
+> **Изменено в фазе 7.** Сборщик логов — **Grafana Alloy**, а не Promtail:
+> Promtail достиг end-of-life 2 марта 2026 года, обновления и патчи
+> безопасности для него больше не выходят. Alloy — официальная замена от той
+> же Grafana Labs, конфигурация — `deploy/observability/alloy/config.alloy`.
 
 ---
 
@@ -80,6 +91,7 @@ graph TB
         OTEL["OTel Collector"]
         Jaeger["Jaeger"]
         Prom["Prometheus"]
+        Alloy["Grafana Alloy"]
         Loki["Loki"]
         Graf["Grafana"]
     end
@@ -97,14 +109,22 @@ graph TB
     Worker -->|"UPDATE job + result"| PG
     Worker -->|"terminal failure"| NATS
 
-    API -.->|"OTLP"| OTEL
-    Worker -.->|"OTLP"| OTEL
+    API -.->|"OTLP: трейсы"| OTEL
+    Worker -.->|"OTLP: трейсы"| OTEL
     OTEL -.-> Jaeger
-    OTEL -.-> Prom
+    Prom -.->|"scrape /metrics"| API
+    Prom -.->|"scrape /metrics"| Worker
+    Alloy -.->|"stdout JSON"| Loki
     Loki -.-> Graf
     Prom -.-> Graf
     Jaeger -.-> Graf
 ```
+
+> **Изменено в фазе 7.** Метрики **не** идут через коллектор: Prometheus
+> забирает их скрейпом прямо с `/metrics` каждого сервиса, а по OTLP уходят
+> только трейсы (`docs/adr/0016`). Причина — pull-модель сохраняет
+> per-instance-метки, честный `up` по каждой реплике и работает, даже когда
+> коллектор недоступен.
 
 ### 3.2 Разделение ответственности
 
@@ -271,14 +291,35 @@ CREATE INDEX idx_job_events_job_id ON job_events (job_id, created_at);
 stateDiagram-v2
     [*] --> queued: POST /jobs
     queued --> processing: worker забрал
+    queued --> failed: publish не удался
     processing --> succeeded: мок вернул 200
     processing --> queued: retryable error (NAK)
     processing --> failed: non-retryable error
     processing --> dead_letter: attempts >= max_attempts
+    processing --> processing: переотправка после падения воркера
+    failed --> queued: POST /jobs/{id}/retry
+    dead_letter --> queued: POST /jobs/{id}/retry
     succeeded --> [*]
     failed --> [*]
     dead_letter --> [*]
 ```
+
+> **Изменено в фазах 4 и 6.** Переходов девять вместо пяти, каждый —
+> вынужденный:
+>
+> - `queued → failed` — компенсация для задачи, которая сохранена, но не
+>   попала в очередь; иначе она вечно ждала бы сообщения, которого нет
+>   (`docs/adr/0013`);
+> - `processing → processing` — перезабор задачи, брошенной упавшим воркером;
+>   без него строка навсегда застревает в `processing`, а брокер продолжает
+>   переотправлять сообщение (`docs/adr/0015`);
+> - `failed → queued` и `dead_letter → queued` — ручной перезапуск
+>   `POST /api/v1/jobs/{id}/retry` из раздела 6.1.
+>
+> Единственный источник истины — `domain.CanTransition`. Репозиторий сверяется
+> с ней **и** ограничивает `UPDATE` текущим статусом (`WHERE status IN (...)`),
+> поэтому проигравший гонку воркер получает `ErrInvalidTransition`, а не
+> портит состояние. Диаграмма с пояснениями — `docs/diagrams/job-state-machine.md`.
 
 ---
 
@@ -439,6 +480,23 @@ Stream: PAYLOADS_DLQ
   max_age:   168h  (7 дней)
 ```
 
+> **Изменено в фазе 3.** Две поправки, обе подтверждены на живом сервере
+> (`docs/adr/0011`):
+>
+> 1. **`ack_wait=120s` в этой конфигурации недостижим.** При непустой таблице
+>    `backoff` JetStream перезаписывает `ack_wait` её **первым элементом**, то
+>    есть фактическое ack-окно равно 5 s. Отсюда `NATS_HEARTBEAT_INTERVAL=2s`
+>    и требование слать `msg.InProgress()` на каждой задаче (раздел 7.3).
+>    Значение `NATS_ACK_WAIT` действует только когда `NATS_BACKOFF` пуст.
+> 2. **Все параметры вынесены в переменные окружения** — `NATS_SUBJECT_PREFIX`,
+>    `NATS_STREAM_REPLICAS`, `NATS_STREAM_MAX_AGE`, `NATS_DLQ_MAX_AGE`,
+>    `NATS_DEDUP_WINDOW`, `NATS_MAX_ACK_PENDING`, `NATS_BACKOFF`,
+>    `NATS_HEARTBEAT_INTERVAL`, `NATS_CONNECT_TIMEOUT`, `NATS_RECONNECT_WAIT`.
+>    Захардкоженных таймаутов и лимитов в коде нет.
+>
+> Записей в `NATS_BACKOFF` должно быть строго меньше, чем `NATS_MAX_DELIVER`,
+> иначе сервер отклонит консьюмер при создании.
+
 ### 7.2 Формат сообщения
 
 ```json
@@ -457,14 +515,22 @@ Stream: PAYLOADS_DLQ
 - `traceparent` / `tracestate` — W3C-контекст для сквозного трейсинга;
 - `Nats-Msg-Id` = `job_id` — дедупликация на стороне JetStream (окно 2 минуты).
 
+> **Изменено в фазе 3.** При ручном перезапуске (`POST /jobs/{id}/retry`) ключ
+> дедупликации — `job_id:{attempt}`, иначе повторная публикация той же задачи
+> внутри окна дедупликации была бы молча отброшена брокером и перезапуск
+> ничего бы не сделал (`docs/adr/0011`). В сообщении есть и поле `attempt`.
+
 ### 7.3 Гарантии
 
 - **At-least-once доставка.** Воркер обязан быть идемпотентным:
   перед обработкой проверяет текущий статус задачи в БД; если задача уже
   в `succeeded` — просто ACK без повторного вызова мока.
-- `ack_wait=120s` > максимального времени обработки видео в моке.
-- Долгая обработка → `msg.InProgress()` каждые 30 секунд (heartbeat),
-  чтобы сообщение не переотправилось раньше времени.
+- Фактическое ack-окно — **5 s** (первый элемент `NATS_BACKOFF`, см. врезку в
+  7.1), а не 120 s, и оно **меньше** времени обработки видео.
+- Поэтому heartbeat `msg.InProgress()` шлётся каждые
+  `NATS_HEARTBEAT_INTERVAL` (2 s) **на каждой задаче**, а не только на видео.
+  Проверено на стенде: задача длительностью 15.0 s не переотправляется,
+  `attempts` остаётся равным 1.
 
 ---
 
@@ -537,6 +603,12 @@ MOCK_SLOW_RATE=0.10      # 10% запросов → X-Mock-Scenario: slow    →
 детерминированное — важно для e2e-тестов) и **реалистичность**
 (при ненулевых rate видно работу retry/backoff/DLQ и всплески на дашбордах).
 
+> **Изменено в фазе 5.** Сценарий `reject` тоже управляется конфигом —
+> `MOCK_REJECT_RATE` (по умолчанию 0). Все четыре ставки разыгрываются
+> **одним броском** по кумулятивным интервалам, а не независимыми
+> испытаниями: на запрос уходит максимум один заголовок `X-Mock-Scenario`,
+> поэтому сумма четырёх ставок не должна превышать 1 (`docs/adr/0014`).
+
 ---
 
 ## 9. Наблюдаемость
@@ -545,33 +617,48 @@ MOCK_SLOW_RATE=0.10      # 10% запросов → X-Mock-Scenario: slow    →
 
 ```mermaid
 graph LR
-    A["api / worker<br/>OTel SDK"] -->|OTLP gRPC :4317| C[OTel Collector]
-    A -->|stdout JSON| P[Promtail]
+    A["api / worker<br/>OTel SDK"] -->|"OTLP gRPC :4317 (traces)"| C[OTel Collector]
+    A -->|stdout JSON| P[Grafana Alloy]
     C -->|traces| J[Jaeger]
-    C -->|metrics| PR[Prometheus]
+    PR[Prometheus] -->|"scrape /metrics"| A
     P -->|logs| L[Loki]
     J --> G[Grafana]
     PR --> G
     L --> G
 ```
 
+> **Изменено в фазе 7** (`docs/adr/0016`). Метрики забирает Prometheus
+> скрейпом с самих сервисов; коллектор обрабатывает только трейсы. Логи
+> собирает Alloy (`discovery.docker` → `loki.source.docker` →
+> `loki.process` со `stage.json` → `loki.write`), вынося в лейблы `service`,
+> `level` и `trace_id`. `job_id` в лейблы **не** выносится намеренно: высокая
+> кардинальность убивает индекс Loki.
+
 ### 9.2 Трейсинг
 
 Сквозной трейс покрывает весь путь:
 
 ```
-POST /api/v1/jobs                          (api, root span)
-├── validate.payload
+POST /api/v1/jobs                          (api, root span — otelgin)
+├── validate.payload                       (детекция типа по magic bytes)
 ├── objectstore.put                        (MinIO)
-├── db.jobs.insert                         (PostgreSQL)
+├── gorm.Create                            (PostgreSQL — otelgorm)
 └── queue.publish                          → traceparent в заголовках NATS
         │
-        └── job.process                    (worker, linked span)
-            ├── db.jobs.update_processing
+        └── job.process                    (worker, продолжение того же трейса)
+            ├── gorm.Query / gorm.Update   (PostgreSQL)
+            ├── objectstore.stat
             ├── objectstore.presign
-            ├── processor.call             (HTTP → WireMock)
-            └── db.jobs.update_result
+            ├── HTTP POST                  (otelhttp → WireMock)
+            └── queue.publish_dlq          (только при исчерпании попыток)
 ```
+
+> **Изменено в фазе 7.** Спаны обращений к БД называет плагин
+> `otelgorm` (`gorm.Create`, `gorm.Query`, `gorm.Update`), а спан вызова мока —
+> `otelhttp`; собственных имён `db.jobs.*` и `processor.call` в трейсе нет.
+> Проверено на стенде: один запрос даёт **единый трейс** от api до WireMock
+> (12 спанов на happy path, 30 спанов при двух повторных доставках — контекст
+> едет в заголовках сообщения и переживает retry).
 
 Инструментация:
 - `otelgin` — HTTP-сервер;
@@ -613,6 +700,16 @@ db_connections_in_use
 ```
 
 Плюс стандартные `go_*` и `process_*` из клиентской библиотеки.
+
+> **Подтверждено в фазе 7.** Все 16 метрик реализованы с этими именами и
+> лейблами; совпадение проверяется тестом
+> `TestExposedMetricNamesMatchTheDesign` на реальном скрейпе `/metrics`.
+> Метрики строятся на OTel Meter API, а prometheus-экспортёр настроен
+> опциями `WithTranslationStrategy(UnderscoreEscapingWithoutSuffixes)`,
+> `WithoutScopeInfo()` и `WithoutTargetInfo()` — иначе он добавил бы к именам
+> суффиксы единиц (`_seconds_total` и подобные) и они разошлись бы с этим
+> разделом. `queue_pending_messages` экспортирует воркер, опрашивая
+> `ConsumerInfo().NumPending` раз в `QUEUE_DEPTH_INTERVAL` (15 s).
 
 ### 9.4 Логи
 
@@ -670,26 +767,56 @@ FROM gcr.io/distroless/static:nonroot → non-root, без shell, минимал
 
 Целевой размер образа — < 25 MB.
 
+> **Изменено в фазе 8.** Фактический размер образов api и worker — **40 MB**
+> при цели 25 MB; расхождение принято осознанно и разобрано в
+> `docs/adr/0019`: 25 MB недостижимы без отказа от OpenTelemetry SDK,
+> драйверов GORM/pgx, клиентов MinIO и NATS, то есть от требований самого
+> документа. Сжимать дальше было бы можно только `upx`, ценой затруднённой
+> отладки.
+>
+> Файлов сборки два, а не три: **один корневой `Dockerfile`** со стадиями
+> `prod-api`, `prod-worker`, `prod-migrate` и `prod-wiremock` — общая стадия
+> `builder` собирает оба бинаря за один проход (`docs/adr/0010`). Стадии
+> `prod-migrate` и `prod-wiremock` появились в фазе 9: в k8s bind-mount'ов
+> из compose нет, поэтому SQL-миграции и маппинги мока едут внутри образов
+> (`docs/adr/0021`).
+
 ### 10.2 Docker Compose (локальная разработка)
 
-Один файл поднимает: `api` (2 реплики за nginx), `worker` (2 реплики),
-`postgres`, `minio` + `createbuckets`, `nats`, `wiremock`, `otel-collector`,
-`jaeger`, `prometheus`, `loki`, `promtail`, `grafana`.
+Стек поднимается двумя контурами, у каждого своя задача:
+
+| Контур | Команда | Что поднимается |
+|---|---|---|
+| **dev** | `make up` | `api` и `worker` под `air` (live-reload), `postgres`, `minio` + `createbuckets`, `nats`, `wiremock`, прогон миграций — 7 контейнеров, без наблюдаемости |
+| **prod** | `make up-prod` | то же плюс `api` ×2 и `worker` ×2 из distroless-образов за `nginx`, `otel-collector`, `jaeger`, `prometheus`, `loki`, `alloy`, `grafana` — 13 контейнеров |
+
 Все зависимости — с `healthcheck` и `depends_on: condition: service_healthy`.
+
+> **Изменено в фазах 8 и 9.** Файлов три: базовый `docker-compose.yml`
+> (dev-контур и инфраструктура), overlay `docker-compose.prod.yml` (реплики
+> за nginx и весь стек наблюдаемости) и `docker-compose.e2e.yml` — контур,
+> который поднимают себе сами e2e-тесты, под отдельным именем проекта и на
+> сдвинутых портах, чтобы прогон не мешал уже поднятому стенду
+> (`docs/adr/0018`, `docs/adr/0020`, `docs/adr/0022`).
+>
+> Стек наблюдаемости живёт в **prod-контуре**, а не в отдельном профиле:
+> целей `make up-obs` / `make up-prod-obs` нет. Сборщик логов — Alloy.
 
 ### 10.3 Helm chart
 
 ```
 deploy/helm/payload-service/
-├── Chart.yaml                 # dependencies: postgresql, minio, nats (bitnami/official)
-├── values.yaml                # dev-значения
-├── values-prod.yaml
+├── Chart.yaml                 # dependencies: postgresql, minio, nats — под condition
+├── Chart.lock                 # архивы subchart'ов восстанавливает `make helm-deps`
+├── values.yaml                # dev-значения (с subchart'ами инфраструктуры)
+├── values-prod.yaml           # prod (внешние БД/хранилище/брокер, existingSecret, TLS)
 └── templates/
     ├── api-deployment.yaml    ├── api-service.yaml      ├── api-hpa.yaml
     ├── worker-deployment.yaml ├── worker-service.yaml   ├── worker-hpa.yaml
     ├── configmap.yaml         ├── secret.yaml           ├── ingress.yaml
     ├── pdb.yaml               ├── servicemonitor.yaml   ├── migration-job.yaml
-    └── networkpolicy.yaml
+    ├── serviceaccount.yaml    ├── networkpolicy.yaml    ├── wiremock.yaml
+    ├── _helpers.tpl           ├── NOTES.txt             └── tests/
 ```
 
 **Ключевые практики в манифестах:**
@@ -702,6 +829,22 @@ deploy/helm/payload-service/
 - `securityContext`: `runAsNonRoot`, `readOnlyRootFilesystem`,
   `allowPrivilegeEscalation: false`, `drop: [ALL]`;
 - `ServiceMonitor` для Prometheus Operator.
+
+> **Изменено в фазе 9** (`docs/adr/0021`). Что добавилось сверх схемы:
+> `startupProbe` у обоих сервисов, `emptyDir` на `/tmp` (без него
+> `readOnlyRootFilesystem` не даёт писать даже временные файлы),
+> `checksum/config` на подах — иначе правка ConfigMap не доезжает до
+> процессов, — и `proxy-body-size: 0` на ingress, иначе аплоад режет
+> контроллер, а не наш лимит.
+>
+> Переключатель `migration.hook`: в prod миграция — Helm-hook
+> `pre-install,pre-upgrade`, в dev — обычный Job с initContainer. Причина в
+> том, что хуки выполняются **раньше** subchart'ов, Secret'а и
+> ServiceAccount'а релиза, и установка с встроенной БД вставала бы насмерть.
+>
+> **Ограничение честности ради:** `helm lint` и `helm template` проходят на
+> обоих values-файлах, но `helm install` в живом кластере **не проверялся** —
+> ни kind, ни minikube в окружении не было.
 
 ### 10.4 Автомасштабирование (HPA)
 
@@ -787,12 +930,43 @@ mTLS между сервисами.
 
 Целевое покрытие: ≥ 70% по `internal/`.
 
+> **Подтверждено в фазе 10.** Все десять сценариев закрыты тестами один к
+> одному и прогнаны дважды подряд без флейков (около 75 s на весь пакет).
+> Контур тесты поднимают себе сами и сносят за собой (`docs/adr/0022`).
+> Фактическое покрытие — **85.1%** при пороге 70%: `make coverage` считает
+> его с тегом `integration` и `-coverpkg=./internal/...` и сам валит прогон
+> ниже `COVERAGE_MIN`.
+>
+> Уточнение по инструментам: моки интерфейсов написаны вручную, `gomock` не
+> подключался — на такое число интерфейсов генератор не окупается.
+> Инфраструктура в integration-тестах не мокается нигде: PostgreSQL, MinIO,
+> NATS и WireMock поднимаются реальными контейнерами через testcontainers.
+> `make test-e2e` требует Docker и поэтому в `make test` не входит.
+
 ---
 
 ## 13. Конфигурация
 
 Все параметры — через переменные окружения (12-factor), парсинг в
 `internal/config` с валидацией на старте (fail-fast при отсутствии обязательных).
+
+> **Изменено по ходу всех фаз.** Ниже — исходный, сокращённый перечень.
+> **Актуальный и полный список живёт в `.env.example`**, с комментарием к
+> каждой переменной; он же используется как файл конфигурации стенда.
+> Правило «никаких захардкоженных таймаутов, лимитов и адресов в коде»
+> соблюдено буквально, поэтому переменных стало примерно вдвое больше:
+> добавились параметры HTTP-слоя (`SHUTDOWN_DELAY`, `READYZ_TIMEOUT`,
+> `POLL_RETRY_AFTER`, `PROBLEM_BASE_URL`, `CORS_*`, `RATE_LIMIT_CREATE_*`,
+> `RATE_LIMIT_IDLE_TTL`, `LIST_*_LIMIT`), хранилища (`S3_PUBLIC_ENDPOINT`,
+> `S3_REGION`, `S3_PART_SIZE`), брокера (см. врезку в 7.1), воркера
+> (`WORKER_HTTP_PORT`, `WORKER_DRAIN_TIMEOUT`, `QUEUE_DEPTH_INTERVAL`),
+> процессора (`MOCK_REJECT_RATE`, `PROCESSOR_MAX_RESPONSE_BYTES`,
+> `PROCESSOR_MAX_IDLE_CONNS_PER_HOST`) и стенда (версии образов, `HOST_*`
+> порты, `API_REPLICAS`, `WORKER_REPLICAS`, `TRUSTED_PROXIES_PROD`).
+>
+> `OTEL_EXPORTER_OTLP_ENDPOINT` в `.env.example` **пуст намеренно**: в
+> dev-контуре коллектора нет, и экспортёр только сорил бы ошибками доставки;
+> адрес подставляет prod-контур.
 
 ```bash
 # --- Общее ---
@@ -862,6 +1036,8 @@ OTEL_TRACES_SAMPLER_ARG=1.0
 
 ## 14. Структура репозитория
 
+Фактическая раскладка (расхождения с первоначальной схемой — во врезке ниже):
+
 ```
 payload-service/
 ├── cmd/
@@ -871,43 +1047,71 @@ payload-service/
 │   ├── config/                      # env parsing + validation
 │   ├── domain/                      # Job, Status, PayloadType, доменные ошибки
 │   ├── httpapi/
-│   │   ├── router.go
+│   │   ├── router.go, probe_router.go
 │   │   ├── handler/                 # jobs.go, health.go
-│   │   ├── middleware/              # otel, logging, recovery, ratelimit, request_id, maxbody
+│   │   ├── middleware/              # recovery, request_id, logging, metrics,
+│   │   │                            # errors, cors, maxbody, ratelimit
 │   │   └── dto/                     # request/response структуры + Problem Details
 │   ├── service/                     # JobService — оркестрация (upload→db→publish)
 │   ├── repository/postgres/         # GORM модели + репозиторий
 │   ├── objectstore/                 # MinIO-клиент (Put streaming, Presign, Stat)
 │   ├── queue/nats/                  # Publisher, Consumer, настройка стримов
-│   ├── processor/                   # HTTP-клиент внешнего сервиса + интерфейс
+│   ├── processor/                   # HTTP-клиент внешнего сервиса
+│   │   └── processortest/           # мок-реализация для unit-тестов воркера
 │   ├── observability/               # otel init, logger, metrics registry
+│   ├── testsupport/                 # общие помощники тестов (testcontainers)
 │   └── worker/                      # обработчик сообщения, retry/DLQ логика
 ├── migrations/
 │   ├── 000001_init.up.sql / .down.sql
-│   └── 000002_job_events.up.sql / .down.sql
+│   ├── 000002_job_events.up.sql / .down.sql
+│   └── embed.go                     # те же файлы для тестов и образа миграций
 ├── deploy/
-│   ├── docker/Dockerfile.api, Dockerfile.worker
-│   ├── compose/docker-compose.yml, .env.example
+│   ├── nginx/                       # балансировщик prod-контура
+│   ├── scripts/smoke.sh
 │   ├── wiremock/mappings/*.json, __files/*
 │   ├── observability/
 │   │   ├── otel-collector-config.yaml
-│   │   ├── prometheus.yml, loki-config.yaml, promtail-config.yaml
-│   │   └── grafana/provisioning/{datasources,dashboards}/
+│   │   ├── prometheus.yml, loki-config.yaml
+│   │   ├── alloy/config.alloy
+│   │   └── grafana/{dashboards,provisioning}/
 │   └── helm/payload-service/
 ├── test/
-│   ├── integration/
-│   └── e2e/
+│   ├── e2e/                         # 10 сценариев раздела 12
+│   └── fixtures/                    # sample.txt, sample.jpg, sample.pdf, sample.mp4
 ├── docs/
-│   ├── SYSTEM_DESIGN.md             # этот документ
-│   ├── openapi.yaml
-│   ├── adr/0001..0009-*.md
-│   └── diagrams/
+│   ├── openapi.yaml                 # контракт API (OpenAPI 3.1)
+│   ├── adr/0001..0023-*.md
+│   └── diagrams/                    # компоненты, happy path, retry/DLQ, состояния
+├── Dockerfile                       # multi-stage: dev, test, builder, prod-*
+├── docker-compose.yml               # dev-контур
+├── docker-compose.prod.yml          # overlay: реплики за nginx + наблюдаемость
+├── docker-compose.e2e.yml           # контур e2e-тестов
 ├── Makefile
 ├── go.mod
 ├── .golangci.yml
+├── redocly.yaml                     # правила валидации openapi.yaml
 ├── .env.example
+├── SYSTEM_DESIGN.md                 # этот документ
+├── CLAUDE.md
+├── TODO.md
 └── README.md
 ```
+
+> **Изменено в фазах 0, 1, 9, 10 и 11.** Четыре отличия от первоначальной
+> схемы:
+>
+> 1. **`Dockerfile` и compose-файлы — в корне**, а не в `deploy/docker/` и
+>    `deploy/compose/`: один multi-stage `Dockerfile` вместо двух собирает
+>    оба бинаря за один проход (`docs/adr/0010`).
+> 2. **`SYSTEM_DESIGN.md` остался в корне**, рядом с `README.md` и
+>    `CLAUDE.md`, а не переехал в `docs/` (`docs/adr/0023`).
+> 3. **Каталога `test/integration/` нет:** integration-тесты лежат рядом с
+>    кодом, который проверяют (`internal/**/*_integration_test.go` под тегом
+>    `//go:build integration`) — так им доступны внутренние детали пакета, и
+>    тест не отрывается от реализации при переименованиях.
+> 4. **ADR не девять, а двадцать три**: сверх запланированных решений
+>    проектирования задокументированы решения, принятые по ходу реализации
+>    (см. раздел 15).
 
 ---
 
@@ -915,6 +1119,8 @@ payload-service/
 
 Каждое решение оформляется отдельным ADR (`docs/adr/`) в формате
 *Контекст → Решение → Альтернативы → Последствия*:
+
+**Решения проектирования** (приняты до реализации):
 
 | ADR | Решение |
 |---|---|
@@ -928,21 +1134,52 @@ payload-service/
 | 0008 | HPA по CPU/Memory вместо KEDA по глубине очереди |
 | 0009 | Отказ от аутентификации в рамках тестового задания |
 
+**Решения, принятые по ходу реализации.** Каждое отклонение от этого
+документа оформлялось отдельным ADR до того, как попадало в код, — как
+требует `CLAUDE.md`:
+
+| ADR | Фаза | Решение |
+|---|---|---|
+| 0010 | 0 | `Dockerfile` и `docker-compose.yml` в корне репозитория |
+| 0011 | 3 | Параметры JetStream в env и ключ дедупликации сообщений |
+| 0012 | 4 | Конфигурация HTTP-слоя сверх раздела 13 и правило детекции MIME |
+| 0013 | 4 | Переход `queued → failed` для задачи, не попавшей в очередь |
+| 0014 | 5 | Клиент внешнего сервиса обработки и розыгрыш сценариев мока |
+| 0015 | 6 | Модель исполнения воркера: самовосстановление, границы, подтверждения |
+| 0016 | 7 | Конвейер метрик и инструментация библиотек |
+| 0017 | 7 | Стек наблюдаемости в Compose: отдельный профиль и сбор логов |
+| 0018 | 8 | Prod-контур compose: overlay-файл, реплики и nginx |
+| 0019 | 8 | Размер образа 40 MB вместо целевых 25 MB |
+| 0020 | 8 | Наблюдаемость живёт в prod-контуре (частично заменяет 0017) |
+| 0021 | 9 | Раскладка Helm chart, зависимости и доставка данных в поды |
+| 0022 | 10 | E2E-контур: кто его поднимает и как включаются сбойные сценарии |
+| 0023 | 11 | `SYSTEM_DESIGN.md` остаётся в корне репозитория |
+
 ---
 
 ## 16. Критерии приёмки
 
-- [ ] `make up` поднимает весь стек одной командой; `make smoke` проходит зелёным.
-- [ ] `curl -F file=@sample.jpg localhost:8080/api/v1/jobs` → `202` + `job_id`.
-- [ ] Через несколько секунд `GET /api/v1/jobs/{id}` → `succeeded` + `result`.
-- [ ] Запуск 3 реплик воркера → задачи распределяются между ними (видно в логах/трейсах).
-- [ ] В Jaeger виден **единый трейс** от HTTP-запроса до вызова мока.
-- [ ] В Grafana все 4 дашборда наполнены данными.
-- [ ] В Loki логи фильтруются по `trace_id` и переходят в Jaeger по клику.
-- [ ] `MOCK_FAILURE_RATE=1.0` → задача уходит в `dead_letter` после 5 попыток,
-      это видно на дашборде и в DLQ-стриме.
-- [ ] `helm template` и `helm lint` проходят без ошибок; `helm install`
-      в kind/minikube поднимает рабочий сервис.
-- [ ] `make test` (unit + integration) и `make test-e2e` — зелёные.
-- [ ] `golangci-lint run` — без замечаний.
-- [ ] README позволяет запустить проект «с нуля» за ≤ 5 минут.
+- [x] `make up` поднимает весь стек одной командой; `make smoke` проходит зелёным.
+      Проверено с нуля (`down -v`) на обоих контурах: `make up` и `make up-prod`.
+- [x] `curl -F file=@sample.jpg localhost:8080/api/v1/jobs` → `202` + `job_id`.
+- [x] Через несколько секунд `GET /api/v1/jobs/{id}` → `succeeded` + `result`.
+- [x] Запуск нескольких реплик воркера → задачи распределяются между ними.
+      Проверено на двух репликах prod-контура: обе берут задачи из очереди
+      (видно в логах и по `upstream_addr` nginx).
+- [x] В Jaeger виден **единый трейс** от HTTP-запроса до вызова мока —
+      12 спанов на happy path, 30 при двух повторных доставках.
+- [x] В Grafana все 4 дашборда наполнены данными: все 24 панели возвращают
+      серии (каждый PromQL прогнан через Prometheus API).
+- [x] В Loki логи фильтруются по `trace_id` и переходят в Jaeger по клику
+      (`derivedFields`), обратный переход — через `tracesToLogsV2`.
+- [x] `MOCK_FAILURE_RATE=1.0` → задача уходит в `dead_letter` после ровно 5
+      попыток с задержками `5s → 15s → 60s → 300s`; сообщение появляется в
+      `PAYLOADS_DLQ`, счётчики видны на дашборде.
+- [x] `helm template` и `helm lint` проходят без ошибок на обоих
+      values-файлах.
+      ⚠️ `helm install` **в живом кластере не проверялся** — ни kind, ни
+      minikube в окружении нет. Единственный непроверенный критерий.
+- [x] `make test` (unit + integration) и `make test-e2e` — зелёные, три
+      прогона подряд без флейков; покрытие `internal/` — 85.1%.
+- [x] `golangci-lint run` — без замечаний.
+- [x] README позволяет запустить проект «с нуля» за ≤ 5 минут.

@@ -1,0 +1,41 @@
+# Конфигурация валидатора OpenAPI (`make openapi-validate`).
+# Запускается образом redocly/cli из профиля tools docker-compose.
+apis:
+  payload-service:
+    root: docs/openapi.yaml
+
+extends:
+  - recommended
+
+rules:
+  # Спецификация одна и живёт в репозитории: ссылаться на публичный сервер
+  # незачем, а сам сервис деплоится под адресом окружения.
+  no-server-trailing-slash: error
+  # Каждый ответ об ошибке обязан быть Problem Details — это инвариант №5
+  # (trace_id в теле и в заголовке), и правило не даёт добавить эндпоинт,
+  # который отвечает голым JSON.
+  operation-4xx-problem-details-rfc7807: error
+  # Описания на русском обязательны: документ читает человек, а не генератор.
+  operation-description: error
+  operation-operationId: error
+  operation-summary: error
+  tag-description: error
+  # Примеры проверяются против схем — расхождение примера и схемы вводит в
+  # заблуждение сильнее, чем его отсутствие.
+  no-invalid-media-type-examples:
+    severity: error
+    allowAdditionalProperties: false
+  # Security-схем в API нет намеренно (ADR-0009), поэтому правила про них
+  # выключены — иначе они требуют описать несуществующую аутентификацию.
+  security-defined: off
+  # Публичного адреса у сервиса нет: он разворачивается под адресом своего
+  # окружения, а в документе перечислены адреса локального стенда.
+  no-server-example.com: off
+  # `GET /jobs/{id}/download` отвечает 302 — это его нормальный исход, а не
+  # отсутствие успешного ответа.
+  operation-2xx-response: off
+  # `/healthz`, `/readyz` и `/metrics` не отдают 4xx ни при каких условиях
+  # (readiness отвечает 503). Описывать несуществующий ответ ради правила —
+  # значит врать в документации; 4xx клиентских эндпоинтов перечислены явно и
+  # проверяются правилом operation-4xx-problem-details-rfc7807 выше.
+  operation-4xx-response: off
