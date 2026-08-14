@@ -1,0 +1,126 @@
+{
+  "uid": "payload-runtime-infra",
+  "title": "Runtime & Infra",
+  "description": "Go-рантайм обоих сервисов, пул соединений с БД и число живых инстансов.",
+  "tags": ["payload-service"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Горутины",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, instance) (go_goroutines)",
+          "legendFormat": "{{service}} — {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Куча (heap in use)",
+      "description": "Загрузка идёт потоком: пик не должен следовать за размером файла.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, instance) (go_memstats_heap_inuse_bytes)",
+          "legendFormat": "{{service}} — {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "CPU процесса",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, instance) (rate(process_cpu_seconds_total[$__rate_interval]))",
+          "legendFormat": "{{service}} — {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Соединения с БД в работе",
+      "description": "Потолок — DB_MAX_OPEN_CONNS. Упёрлось в потолок — запросы ждут пул, а не базу.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (service, instance) (db_connections_in_use)",
+          "legendFormat": "{{service}} — {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Пауза GC",
+      "description": "go_gc_duration_seconds — summary, а не гистограмма: квантили считает сам рантайм, histogram_quantile здесь неприменим.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (service) (go_gc_duration_seconds{quantile=\"0.75\"})",
+          "legendFormat": "{{service}} p75"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (service) (go_gc_duration_seconds{quantile=\"1\"})",
+          "legendFormat": "{{service}} максимум"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Живые инстансы",
+      "description": "Масштабирование проверяется здесь: docker compose up --scale worker=3 добавляет строки.",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count by (job) (up == 1)",
+          "legendFormat": "{{job}}",
+          "instant": true
+        }
+      ]
+    }
+  ]
+}

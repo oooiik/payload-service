@@ -165,15 +165,22 @@ func (c *Consumer) Stop(ctx context.Context) error {
 	}
 }
 
-// Pending reports how many messages the consumer has yet to deliver. Phase 7
-// exports it as queue_pending_messages; it is also the number a horizontal
-// autoscaler would look at.
-func (c *Consumer) Pending(ctx context.Context) (uint64, error) {
+// Pending reports how many messages the consumer has yet to deliver, together
+// with the stream and consumer they belong to. It is exported as
+// queue_pending_messages; it is also the number a horizontal autoscaler would
+// look at.
+func (c *Consumer) Pending(ctx context.Context) (queue.Depth, error) {
+	depth := queue.Depth{Stream: c.cfg.Stream, Consumer: c.cfg.Consumer}
+
 	info, err := c.consumer.Info(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("queue/nats: consumer info %s: %w", c.cfg.Consumer, err)
+		return depth, fmt.Errorf("queue/nats: consumer info %s: %w", c.cfg.Consumer, err)
 	}
-	return info.NumPending, nil
+
+	// NumPending is an unsigned count that never approaches the signed range;
+	// the conversion is what the metrics API takes.
+	depth.Pending = int64(info.NumPending) //nolint:gosec
+	return depth, nil
 }
 
 // dispatch turns a raw message into a Delivery and hands it to the handler.

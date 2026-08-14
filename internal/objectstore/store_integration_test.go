@@ -62,7 +62,7 @@ func TestMain(m *testing.M) {
 func newStore(t *testing.T) *objectstore.Client {
 	t.Helper()
 
-	store, err := objectstore.New(t.Context(), testS3)
+	store, err := objectstore.New(t.Context(), testS3, nil)
 	require.NoError(t, err)
 	require.NoError(t, store.EnsureBucket(t.Context()))
 	return store
@@ -76,7 +76,7 @@ func sha256Hex(b []byte) string {
 // Every replica calls EnsureBucket on startup, so it has to survive both an
 // existing bucket and a concurrent creator.
 func TestEnsureBucketIsIdempotent(t *testing.T) {
-	store, err := objectstore.New(t.Context(), testS3)
+	store, err := objectstore.New(t.Context(), testS3, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, store.EnsureBucket(t.Context()))
@@ -165,7 +165,7 @@ func TestPresignUsesPublicEndpoint(t *testing.T) {
 	cfg := testS3
 	cfg.PublicEndpoint = "files.example.com"
 
-	store, err := objectstore.New(t.Context(), cfg)
+	store, err := objectstore.New(t.Context(), cfg, nil)
 	require.NoError(t, err)
 
 	url, err := store.Presign(t.Context(), "payloads/2026/08/13/object.bin")

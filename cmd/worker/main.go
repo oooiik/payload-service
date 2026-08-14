@@ -48,11 +48,19 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	shutdownTracing, err := observability.InitTracing(ctx, cfg.App, cfg.OTel)
+	// Telemetry comes first: an instrument or a tracer taken from the global
+	// providers before they are installed stays a no-op for the life of the
+	// process, so everything below depends on this having run.
+	telemetry, err := observability.Init(ctx, cfg.App, cfg.OTel, logger)
 	if err != nil {
 		return err
 	}
-	defer shutdownProvider(logger, shutdownTracing, cfg.HTTP.ShutdownTimeout)
+	defer shutdownProvider(logger, telemetry.Shutdown, cfg.HTTP.ShutdownTimeout)
+
+	metrics, err := observability.NewMetrics()
+	if err != nil {
+		return err
+	}
 
 	db, err := postgres.Open(ctx, cfg.Postgres)
 	if err != nil {
@@ -64,9 +72,13 @@ func run() error {
 		}
 	}()
 
+	if watchErr := metrics.WatchDBConnections(func() int64 { return postgres.ConnectionsInUse(db) }); watchErr != nil {
+		return watchErr
+	}
+
 	// The worker only ever reads from the bucket, so it does not create one:
 	// EnsureBucket belongs to the service that uploads.
-	store, err := objectstore.New(ctx, cfg.S3)
+	store, err := objectstore.New(ctx, cfg.S3, metrics)
 	if err != nil {
 		return err
 	}
@@ -83,7 +95,7 @@ func run() error {
 		return streamErr
 	}
 
-	proc, err := processor.New(cfg.Processor, logger)
+	proc, err := processor.New(cfg.Processor, logger, metrics)
 	if err != nil {
 		return err
 	}
@@ -94,12 +106,19 @@ func run() error {
 		proc,
 		natsqueue.NewPublisher(conn),
 		logger,
+		metrics,
 	)
 
 	consumer, err := natsqueue.NewConsumer(ctx, conn, cfg.Worker)
 	if err != nil {
 		return err
 	}
+
+	// The queue depth is the one signal no delivery produces, so it is sampled
+	// on an interval of its own (SYSTEM_DESIGN.md 9.3).
+	depth := worker.NewDepthWatcher(consumer, metrics, cfg.Worker.QueueDepthInterval, logger)
+	depth.Start(ctx)
+	defer depth.Stop()
 
 	health := handler.NewHealth(cfg.HTTP.ReadyzTimeout,
 		handler.Probe{Name: "postgres", Check: func(ctx context.Context) error { return postgres.Ping(ctx, db) }},
@@ -110,10 +129,10 @@ func run() error {
 	srv := &http.Server{
 		Addr: cfg.Worker.Addr(),
 		Handler: httpapi.NewProbeRouter(httpapi.ProbeDeps{
-			Config:  cfg,
-			Logger:  logger,
-			Metrics: observability.NewMetrics(),
-			Health:  health,
+			Config:    cfg,
+			Logger:    logger,
+			Telemetry: telemetry,
+			Health:    health,
 		}),
 		ReadTimeout:  cfg.HTTP.ReadTimeout,
 		WriteTimeout: cfg.HTTP.WriteTimeout,

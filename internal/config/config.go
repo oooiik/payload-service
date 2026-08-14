@@ -260,6 +260,12 @@ type WorkerConfig struct {
 	// two services stop different things: an unfinished API request lives for
 	// seconds, a video job for tens of them. See docs/adr/0015.
 	DrainTimeout time.Duration `env:"WORKER_DRAIN_TIMEOUT" envDefault:"45s"`
+
+	// QueueDepthInterval is how often the worker asks the broker how many
+	// messages are still waiting, which is what feeds queue_pending_messages.
+	// It costs one request per tick per replica, so it is a knob rather than a
+	// constant. See docs/adr/0016.
+	QueueDepthInterval time.Duration `env:"QUEUE_DEPTH_INTERVAL" envDefault:"15s"`
 }
 
 // Addr returns the listen address of the worker's probe server.
@@ -395,6 +401,7 @@ func (c Config) Validate() error {
 		validatePositive("WORKER_FETCH_BATCH", c.Worker.FetchBatch),
 		validatePort("WORKER_HTTP_PORT", c.Worker.HTTPPort),
 		validatePositiveDuration("WORKER_DRAIN_TIMEOUT", c.Worker.DrainTimeout),
+		validatePositiveDuration("QUEUE_DEPTH_INTERVAL", c.Worker.QueueDepthInterval),
 
 		validateURL("PROCESSOR_BASE_URL", c.Processor.BaseURL),
 		validatePositiveDuration("PROCESSOR_TIMEOUT", c.Processor.Timeout),

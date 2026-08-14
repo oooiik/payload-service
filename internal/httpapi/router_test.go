@@ -33,19 +33,22 @@ import (
 func TestMain(m *testing.M) {
 	gin.SetMode(gin.TestMode)
 
-	// The binaries install a tracer provider before the router; without one
-	// otelgin records nothing and no response could carry a trace id, so the
-	// tests run against the same setup production does.
-	shutdown, err := observability.InitTracing(context.Background(),
+	// The binaries install the providers before the router; without a tracer
+	// provider otelgin records nothing and no response could carry a trace id,
+	// so the tests run against the same setup production does. Tests that
+	// assert on a scrape install their own through testTelemetry — this one is
+	// the floor under the rest.
+	telemetry, err := observability.Init(context.Background(),
 		config.AppConfig{Env: config.EnvDev, ServiceName: "payload-api"},
-		config.OTelConfig{ServiceName: "payload-api", TracesSampler: "always_on", TracesSamplerArg: 1},
+		config.OTelConfig{ServiceName: "payload-api", TracesSampler: observability.SamplerAlwaysOn, TracesSamplerArg: 1},
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
 	if err != nil {
 		panic(err)
 	}
 
 	code := m.Run()
-	_ = shutdown(context.Background())
+	_ = telemetry.Shutdown(context.Background())
 	os.Exit(code)
 }
 
@@ -147,16 +150,41 @@ func testConfig() config.Config {
 	}
 }
 
+// testTelemetry installs the providers for one test and returns the two
+// handles the router needs: the registry behind GET /metrics and the
+// instruments the middleware records into. Both are per-test, so one test's
+// requests never show up in another's scrape.
+func testTelemetry(t *testing.T) (*observability.Telemetry, *observability.Metrics) {
+	t.Helper()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// No endpoint: spans are recorded so responses carry a trace id, and
+	// nothing is exported anywhere.
+	telemetry, err := observability.Init(t.Context(),
+		config.AppConfig{Env: config.EnvDev, LogLevel: "info", ServiceName: "payload-api"},
+		config.OTelConfig{ServiceName: "payload-api", TracesSampler: observability.SamplerAlwaysOn, TracesSamplerArg: 1},
+		logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = telemetry.Shutdown(context.Background()) })
+
+	metrics, err := observability.NewMetrics()
+	require.NoError(t, err)
+
+	return telemetry, metrics
+}
+
 func newTestServer(t *testing.T, cfg config.Config, svc *fakeService, probes ...handler.Probe) http.Handler {
 	t.Helper()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	telemetry, metrics := testTelemetry(t)
 	router, err := httpapi.NewRouter(httpapi.Deps{
-		Config:  cfg,
-		Logger:  logger,
-		Metrics: observability.NewMetrics(),
-		Jobs:    handler.NewJobs(svc, httpapi.BasePath, cfg.HTTP, cfg.Limits, logger),
-		Health:  handler.NewHealth(cfg.HTTP.ReadyzTimeout, probes...),
+		Config:    cfg,
+		Logger:    logger,
+		Metrics:   metrics,
+		Telemetry: telemetry,
+		Jobs:      handler.NewJobs(svc, httpapi.BasePath, cfg.HTTP, cfg.Limits, logger),
+		Health:    handler.NewHealth(cfg.HTTP.ReadyzTimeout, probes...),
 	})
 	require.NoError(t, err)
 	return router
@@ -728,12 +756,14 @@ func TestReadyzFailsWhileDraining(t *testing.T) {
 	health := handler.NewHealth(cfg.HTTP.ReadyzTimeout,
 		handler.Probe{Name: "postgres", Check: func(context.Context) error { return nil }})
 
+	telemetry, metrics := testTelemetry(t)
 	router, err := httpapi.NewRouter(httpapi.Deps{
-		Config:  cfg,
-		Logger:  logger,
-		Metrics: observability.NewMetrics(),
-		Jobs:    handler.NewJobs(&fakeService{}, httpapi.BasePath, cfg.HTTP, cfg.Limits, logger),
-		Health:  health,
+		Config:    cfg,
+		Logger:    logger,
+		Metrics:   metrics,
+		Telemetry: telemetry,
+		Jobs:      handler.NewJobs(&fakeService{}, httpapi.BasePath, cfg.HTTP, cfg.Limits, logger),
+		Health:    health,
 	})
 	require.NoError(t, err)
 

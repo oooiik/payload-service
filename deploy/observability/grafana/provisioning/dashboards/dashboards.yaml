@@ -1,0 +1,16 @@
+# Дашборды лежат в репозитории как JSON и подкладываются провижинингом:
+# правки в UI не сохраняются, источник правды — файлы.
+
+apiVersion: 1
+
+providers:
+  - name: payload-service
+    orgId: 1
+    folder: Payload Service
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

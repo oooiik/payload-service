@@ -7,11 +7,18 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/oooiik/payload-service/internal/config"
 	"github.com/oooiik/payload-service/internal/queue"
 )
+
+// tracerName identifies the instrumentation scope of the spans this package
+// opens.
+const tracerName = "github.com/oooiik/payload-service/internal/queue/nats"
 
 // Header names carried alongside the message body. The trace headers are
 // written by the propagator; these are ours.
@@ -24,14 +31,15 @@ const (
 // Publisher writes job messages into the work stream and dead letters into the
 // DLQ stream. It is safe for concurrent use.
 type Publisher struct {
-	js  jetstream.JetStream
-	cfg config.NATSConfig
-	log *slog.Logger
+	js     jetstream.JetStream
+	cfg    config.NATSConfig
+	log    *slog.Logger
+	tracer trace.Tracer
 }
 
 // NewPublisher builds a publisher on an established connection.
 func NewPublisher(conn *Conn) *Publisher {
-	return &Publisher{js: conn.js, cfg: conn.cfg, log: conn.log}
+	return &Publisher{js: conn.js, cfg: conn.cfg, log: conn.log, tracer: otel.Tracer(tracerName)}
 }
 
 // Publish enqueues a job for processing. The publish is synchronous: it
@@ -53,6 +61,20 @@ func (p *Publisher) Publish(ctx context.Context, msg queue.JobMessage) error {
 	}
 
 	subject := ProcessSubject(p.cfg, msg.Type)
+
+	// The span is opened before the headers are written, so what the propagator
+	// injects is this span's context: the worker's job.process then continues
+	// the API's trace through queue.publish rather than beside it (invariant 4).
+	ctx, span := p.tracer.Start(ctx, "queue.publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", subject),
+			attribute.String("job.id", msg.JobID.String()),
+			attribute.String("job.type", msg.Type.String()),
+		))
+	defer span.End()
+
 	natsMsg := &nats.Msg{
 		Subject: subject,
 		Data:    body,
@@ -65,8 +87,12 @@ func (p *Publisher) Publish(ctx context.Context, msg queue.JobMessage) error {
 
 	ack, err := p.js.PublishMsg(ctx, natsMsg)
 	if err != nil {
-		return translateError(fmt.Sprintf("publish job %s", msg.JobID), err)
+		err = translateError(fmt.Sprintf("publish job %s", msg.JobID), err)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
 	}
+	span.SetAttributes(attribute.Bool("messaging.nats.duplicate", ack.Duplicate))
 
 	p.log.DebugContext(ctx, "job message published",
 		slog.String("job_id", msg.JobID.String()),
@@ -102,6 +128,17 @@ func (p *Publisher) PublishDLQ(ctx context.Context, msg queue.DLQMessage) error 
 	}
 
 	subject := DLQSubject(p.cfg)
+
+	ctx, span := p.tracer.Start(ctx, "queue.publish_dlq",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "nats"),
+			attribute.String("messaging.destination.name", subject),
+			attribute.String("job.id", msg.Job.JobID.String()),
+			attribute.Int("job.attempts", msg.Attempts),
+		))
+	defer span.End()
+
 	natsMsg := &nats.Msg{
 		Subject: subject,
 		Data:    body,
@@ -116,7 +153,10 @@ func (p *Publisher) PublishDLQ(ctx context.Context, msg queue.DLQMessage) error 
 	injectTrace(ctx, natsMsg.Header)
 
 	if _, err := p.js.PublishMsg(ctx, natsMsg); err != nil {
-		return translateError(fmt.Sprintf("publish dead letter for job %s", msg.Job.JobID), err)
+		err = translateError(fmt.Sprintf("publish dead letter for job %s", msg.Job.JobID), err)
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return err
 	}
 
 	p.log.WarnContext(ctx, "job moved to dead letter queue",

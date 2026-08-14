@@ -27,6 +27,7 @@ import (
 
 	"github.com/oooiik/payload-service/internal/domain"
 	"github.com/oooiik/payload-service/internal/objectstore"
+	"github.com/oooiik/payload-service/internal/observability"
 	"github.com/oooiik/payload-service/internal/processor"
 	"github.com/oooiik/payload-service/internal/queue"
 )
@@ -106,28 +107,32 @@ type Handler struct {
 	proc  Processor
 	dlq   DeadLetterPublisher
 
-	log    *slog.Logger
-	tracer trace.Tracer
+	log     *slog.Logger
+	tracer  trace.Tracer
+	metrics *observability.Metrics
 
 	// now is the clock, injected so a test can assert on a recorded duration.
 	now func() time.Time
 }
 
-// NewHandler builds the message handler over its dependencies.
+// NewHandler builds the message handler over its dependencies. A nil metrics
+// value records nothing, which is what the unit tests pass.
 func NewHandler(
 	repo JobRepository,
 	store ObjectStore,
 	proc Processor,
 	dlq DeadLetterPublisher,
 	log *slog.Logger,
+	metrics *observability.Metrics,
 ) *Handler {
 	return &Handler{
-		repo:   repo,
-		store:  store,
-		proc:   proc,
-		dlq:    dlq,
-		log:    log,
-		tracer: otel.Tracer(tracerName),
-		now:    time.Now,
+		repo:    repo,
+		store:   store,
+		proc:    proc,
+		dlq:     dlq,
+		log:     log,
+		tracer:  otel.Tracer(tracerName),
+		metrics: metrics,
+		now:     time.Now,
 	}
 }

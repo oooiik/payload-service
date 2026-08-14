@@ -19,12 +19,21 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/oooiik/payload-service/internal/config"
 	"github.com/oooiik/payload-service/internal/domain"
 	"github.com/oooiik/payload-service/internal/objectstore"
+	"github.com/oooiik/payload-service/internal/observability"
 	"github.com/oooiik/payload-service/internal/queue"
 )
+
+// tracerName identifies the instrumentation scope of the spans this package
+// opens.
+const tracerName = "github.com/oooiik/payload-service/internal/service"
 
 // ErrNotEnqueued means the job was stored but its message never reached the
 // broker. The job is marked failed and can be revived with a retry; the API
@@ -67,6 +76,8 @@ type JobService struct {
 	limits      config.LimitsConfig
 	maxAttempts int
 	log         *slog.Logger
+	metrics     *observability.Metrics
+	tracer      trace.Tracer
 
 	// now is the clock, injected so tests can pin the date an object key is
 	// built from.
@@ -75,6 +86,7 @@ type JobService struct {
 
 // New builds the job service. maxAttempts is the broker's delivery limit,
 // recorded on the job so a reader of the row can tell how many tries it had.
+// A nil metrics value records nothing, which is what the unit tests pass.
 func New(
 	repo JobRepository,
 	store ObjectStore,
@@ -82,6 +94,7 @@ func New(
 	limits config.LimitsConfig,
 	maxAttempts int,
 	log *slog.Logger,
+	metrics *observability.Metrics,
 ) *JobService {
 	return &JobService{
 		repo:        repo,
@@ -91,6 +104,8 @@ func New(
 		limits:      limits,
 		maxAttempts: maxAttempts,
 		log:         log,
+		metrics:     metrics,
+		tracer:      otel.Tracer(tracerName),
 		now:         time.Now,
 	}
 }
@@ -182,7 +197,7 @@ func (s *JobService) createWithFile(ctx context.Context, in CreateJobInput) (Cre
 		return CreateResult{}, fmt.Errorf("service: uploaded file is empty: %w", domain.ErrValidation)
 	}
 
-	resolved, err := s.mime.Resolve(in.File.DeclaredContentType, head)
+	resolved, err := s.resolveMIME(ctx, in.File.DeclaredContentType, head)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -258,6 +273,28 @@ func (s *JobService) createWithFile(ctx context.Context, in CreateJobInput) (Cre
 	return s.persistAndEnqueue(ctx, job, compensate)
 }
 
+// resolveMIME decides the payload's type from its first bytes, under a span of
+// its own: it is the validate.payload step of SYSTEM_DESIGN.md 9.2, and a
+// rejected upload is the one case where the trace has to say why the request
+// never reached the storage.
+func (s *JobService) resolveMIME(ctx context.Context, declared string, head []byte) (Resolution, error) {
+	_, span := s.tracer.Start(ctx, "validate.payload")
+	defer span.End()
+
+	resolved, err := s.mime.Resolve(declared, head)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return resolved, err
+	}
+
+	span.SetAttributes(
+		attribute.String("payload.type", resolved.PayloadType.String()),
+		attribute.String("payload.content_type", resolved.ContentType),
+	)
+	return resolved, nil
+}
+
 // persistAndEnqueue writes the job and publishes its message, compensating
 // for whichever of the two fails.
 func (s *JobService) persistAndEnqueue(ctx context.Context, job domain.Job, compensate func(error)) (CreateResult, error) {
@@ -290,11 +327,26 @@ func (s *JobService) persistAndEnqueue(ctx context.Context, job domain.Job, comp
 		return CreateResult{}, fmt.Errorf("%w: %w", ErrNotEnqueued, err)
 	}
 
+	s.metrics.JobCreated(ctx, job.Type.String(), payloadBytes(job))
+
 	s.log.InfoContext(ctx, "job accepted",
 		slog.String("job_id", job.ID.String()),
 		slog.String("type", job.Type.String()),
 	)
 	return CreateResult{Job: job}, nil
+}
+
+// payloadBytes is what job_payload_bytes records: the stored file's size, or
+// the length of the text when there is no file. A job carries one or the other
+// — the payload_present constraint sees to that.
+func payloadBytes(job domain.Job) int64 {
+	if job.SizeBytes != nil {
+		return *job.SizeBytes
+	}
+	if job.PayloadText != nil {
+		return int64(len(*job.PayloadText))
+	}
+	return 0
 }
 
 // publish hands the job to the queue. attempt distinguishes a manual retry

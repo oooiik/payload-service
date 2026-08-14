@@ -681,7 +681,14 @@ func TestPendingReportsBacklog(t *testing.T) {
 	}
 
 	require.Eventually(t, func() bool {
-		pending, pendErr := consumer.Pending(t.Context())
-		return pendErr == nil && pending == 3
+		depth, pendErr := consumer.Pending(t.Context())
+		return pendErr == nil && depth.Pending == 3
 	}, 10*time.Second, 50*time.Millisecond, "pending should count the undelivered backlog")
+
+	// The gauge is labelled by stream and consumer, so the depth carries both
+	// rather than a bare number.
+	depth, err := consumer.Pending(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, cfg.Stream, depth.Stream)
+	require.Equal(t, cfg.Consumer, depth.Consumer)
 }

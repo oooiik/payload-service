@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
+	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/oooiik/payload-service/internal/config"
 	"github.com/oooiik/payload-service/internal/domain"
+	"github.com/oooiik/payload-service/internal/observability"
 )
 
 // processPath is the single endpoint of the processing service (section 8.1).
@@ -30,12 +34,15 @@ type Client struct {
 	maxBody  int64
 	scenario *scenarioPicker
 	log      *slog.Logger
+	metrics  *observability.Metrics
 }
 
 // New builds the client from the configuration. The base URL is validated at
 // startup (config.validateURL), so the only way it fails here is a URL that
 // parses but cannot carry a path.
-func New(cfg config.ProcessorConfig, log *slog.Logger) (*Client, error) {
+//
+// A nil metrics value records nothing, which is what the unit tests pass.
+func New(cfg config.ProcessorConfig, log *slog.Logger, metrics *observability.Metrics) (*Client, error) {
 	endpoint, err := url.JoinPath(cfg.BaseURL, processPath)
 	if err != nil {
 		return nil, fmt.Errorf("processor: build endpoint from %q: %w", cfg.BaseURL, err)
@@ -64,6 +71,7 @@ func New(cfg config.ProcessorConfig, log *slog.Logger) (*Client, error) {
 		maxBody:  cfg.MaxResponseBytes,
 		scenario: newScenarioPicker(cfg, nil),
 		log:      log,
+		metrics:  metrics,
 	}, nil
 }
 
@@ -92,15 +100,19 @@ func (c *Client) Process(ctx context.Context, req ProcessRequest) (ProcessResult
 	// The mock plays a failure scenario only when asked to. A real processing
 	// service ignores the header, so nothing here is conditional on which of
 	// the two is behind PROCESSOR_BASE_URL.
-	if scenario := c.scenario.pick(); scenario != ScenarioNone {
+	scenario := c.scenario.pick()
+	if scenario != ScenarioNone {
 		httpReq.Header.Set(ScenarioHeader, scenario.String())
 		c.log.DebugContext(ctx, "mock scenario injected",
 			slog.String("job_id", req.JobID.String()),
 			slog.String("scenario", scenario.String()))
 	}
 
+	started := time.Now()
+
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
+		c.metrics.ProcessorCall(ctx, scenarioLabel(scenario), transportLabel(ctx, err), time.Since(started))
 		return ProcessResult{}, classifyTransport(ctx, err)
 	}
 	defer func() {
@@ -111,6 +123,12 @@ func (c *Client) Process(ctx context.Context, req ProcessRequest) (ProcessResult
 	}()
 
 	payload, err := c.readBody(resp)
+
+	// Recorded once the body is in hand, not when the headers arrived: the
+	// mock's delay precedes the response, so a call timed at the headers alone
+	// would make the slow scenario look fast.
+	c.metrics.ProcessorCall(ctx, scenarioLabel(scenario), strconv.Itoa(resp.StatusCode), time.Since(started))
+
 	if err != nil {
 		return ProcessResult{}, err
 	}
@@ -127,6 +145,29 @@ func (c *Client) Process(ctx context.Context, req ProcessRequest) (ProcessResult
 	}
 
 	return ProcessResult{Result: payload, StatusCode: resp.StatusCode}, nil
+}
+
+// scenarioLabel names the scenario a call asked the mock for. An empty
+// scenario becomes "none" rather than an empty label value, which a dashboard
+// legend would render as a blank row.
+func scenarioLabel(s Scenario) string {
+	if s == ScenarioNone {
+		return "none"
+	}
+	return s.String()
+}
+
+// transportLabel stands in for the status code of a call that never got one,
+// so processor_calls_total accounts for every attempt and not only the
+// answered ones.
+func transportLabel(ctx context.Context, err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		return "cancelled"
+	}
+	return "error"
 }
 
 // readBody reads at most MaxResponseBytes and treats anything longer as a

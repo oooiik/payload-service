@@ -26,9 +26,15 @@ LDFLAGS              := -X github.com/oooiik/payload-service/internal/observabil
 
 COMPOSE       := docker compose
 COMPOSE_TOOLS := docker compose --profile tools
+COMPOSE_OBS   := docker compose --profile observability
+
+# Адрес коллектора, который получают api и worker под `make up-obs`.
+# В .env он пустой намеренно: без поднятого коллектора экспортёр писал бы
+# ошибку доставки каждые несколько секунд (docs/adr/0017).
+OTEL_COLLECTOR_ENDPOINT ?= http://otel-collector:4317
 
 .PHONY: help build run-api run-worker lint test test-integration test-e2e coverage \
-        up down logs dev migrate-up migrate-down smoke docker-build helm-lint \
+        up up-obs down logs dev migrate-up migrate-down smoke docker-build helm-lint \
         openapi-validate cache-dirs
 
 help: ## показать список целей
@@ -86,11 +92,25 @@ cache-dirs:
 dev: cache-dirs ## поднять api и worker с live-reload (air)
 	$(COMPOSE) up --build api worker
 
-up: cache-dirs ## поднять весь стек в фоне
+up: cache-dirs ## поднять стек приложения в фоне
 	$(COMPOSE) up -d --build
 
-down: ## остановить стек
-	$(COMPOSE) down
+# Стек наблюдаемости поднимается отдельной целью: шесть контейнеров заметно
+# нагружают машину, а повседневной разработке они не нужны (docs/adr/0017).
+# Переменная-цель переопределяет пустое значение из .env, поэтому api и worker
+# пересоздаются уже с адресом коллектора.
+up-obs: OTEL_EXPORTER_OTLP_ENDPOINT := $(OTEL_COLLECTOR_ENDPOINT)
+up-obs: cache-dirs ## поднять стек вместе с наблюдаемостью (Grafana, Jaeger, Prometheus, Loki)
+	$(COMPOSE_OBS) up -d --build
+	@echo
+	@echo "  Grafana     http://localhost:$(or $(HOST_GRAFANA_PORT),3000)"
+	@echo "  Jaeger      http://localhost:$(or $(HOST_JAEGER_PORT),16686)"
+	@echo "  Prometheus  http://localhost:$(or $(HOST_PROMETHEUS_PORT),9090)"
+	@echo "  Loki        http://localhost:$(or $(HOST_LOKI_PORT),3100)"
+	@echo "  Alloy       http://localhost:$(or $(HOST_ALLOY_PORT),12345)"
+
+down: ## остановить стек (включая наблюдаемость)
+	$(COMPOSE_OBS) down
 
 logs: ## логи всех сервисов
 	$(COMPOSE) logs -f --tail=100

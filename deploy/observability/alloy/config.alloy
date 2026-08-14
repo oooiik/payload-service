@@ -1,0 +1,123 @@
+// Grafana Alloy — сборщик логов контейнеров вместо Promtail: тот достиг
+// end-of-life 2 марта 2026 и больше не получает обновлений и патчей
+// безопасности.
+//
+// Конвейер: обнаружить контейнеры → прочитать их логи → разобрать JSON от
+// log/slog → отправить в Loki. UI конвейера — на :12345.
+
+// --- обнаружение ------------------------------------------------------------
+
+discovery.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "10s"
+}
+
+// Из docker-лейблов делаются лейблы Loki. Имя compose-сервиса — то же, что в
+// поле "service" наших логов, поэтому графики и логи сходятся по одному ключу.
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  // Сокет Docker показывает все контейнеры машины, включая посторонние
+  // проекты. Берём только свой: чужие логи — это и лишний трафик в Loki, и
+  // чужие старые записи, которые ingester отвергает как «too far behind».
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    regex         = coalesce(sys.env("COMPOSE_PROJECT_NAME"), "payload-service")
+    action        = "keep"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
+}
+
+// --- чтение -----------------------------------------------------------------
+
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  labels     = {platform = "docker"}
+  forward_to = [loki.process.slog.receiver]
+}
+
+// --- разбор -----------------------------------------------------------------
+
+// api и worker пишут JSON (log/slog), остальные контейнеры — текст. stage.json
+// на текстовой строке просто ничего не извлекает, поэтому один конвейер
+// обслуживает и тех и других.
+loki.process "slog" {
+  stage.json {
+    expressions = {
+      level    = "level",
+      msg      = "msg",
+      trace_id = "trace_id",
+      svc      = "service",
+      job_id   = "job_id",
+    }
+  }
+
+  // level и trace_id — в лейблы: по первому фильтруют, по второму Grafana
+  // строит переход в Jaeger (derivedFields в datasource).
+  //
+  // service перезаписывается значением из самого лога ("payload-api"), а не
+  // именем compose-сервиса ("api"): в Jaeger это service.name, в Prometheus —
+  // лейбл service, и три системы должны называть сервис одинаково, иначе
+  // переход между ними теряет фильтр. У контейнеров без JSON-логов поля нет,
+  // и им остаётся имя из relabel.
+  //
+  // job_id намеренно НЕ выносится: это уникальный идентификатор на каждую
+  // задачу, и лейбл из него взорвал бы кардинальность индекса Loki. Искать по
+  // нему нужно так: {service="payload-worker"} |= "<job_id>".
+  stage.labels {
+    values = {
+      level    = "",
+      trace_id = "",
+      service  = "svc",
+    }
+  }
+
+  // Строка вне запроса (стартовая, например) не имеет trace_id — лейбл со
+  // значением "" ей ни к чему, он только добавляет ветку в индекс.
+  stage.match {
+    selector = "{trace_id=\"\"}"
+
+    stage.label_drop {
+      values = ["trace_id"]
+    }
+  }
+
+  stage.timestamp {
+    source = "time"
+    format = "RFC3339Nano"
+    // Строки без поля time — не наши; для них остаётся время чтения.
+    action_on_failure = "skip"
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+// --- отправка ---------------------------------------------------------------
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+// Живучесть самого Alloy: собственные метрики отдаются на :12345/metrics.
+logging {
+  level  = "warn"
+  format = "json"
+}

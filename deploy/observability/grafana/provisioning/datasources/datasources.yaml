@@ -1,0 +1,52 @@
+# Источники данных заводятся провижинингом, а не руками: стенд должен
+# подниматься одной командой и сразу показывать данные.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 10s
+      httpMethod: POST
+
+  - name: Loki
+    type: loki
+    uid: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      # Переход «лог → трейс» одним кликом: в каждой строке есть trace_id
+      # (invariant 5), Grafana достаёт его лейблом и открывает трейс в Jaeger.
+      derivedFields:
+        - name: TraceID
+          datasourceUid: jaeger
+          matcherType: label
+          matcherRegex: trace_id
+          # Двойной доллар обязателен: в provisioning-файлах Grafana сама
+          # раскрывает ${...} как переменную окружения, и одинарный вариант
+          # сохранился бы пустой строкой — ссылка «лог → трейс» молча исчезает.
+          url: "$${__value.raw}"
+          urlDisplayLabel: "Открыть трейс"
+
+  - name: Jaeger
+    type: jaeger
+    uid: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    jsonData:
+      # Обратный переход «трейс → логи»: из спана в Grafana открывается запрос
+      # к Loki по тому же trace_id.
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: -5m
+        spanEndTimeShift: 5m
+        filterByTraceID: true
+        customQuery: false
+        tags:
+          - key: service.name
+            value: service

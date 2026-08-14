@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/oooiik/payload-service/internal/domain"
+	"github.com/oooiik/payload-service/internal/observability"
 	"github.com/oooiik/payload-service/internal/processor"
 	"github.com/oooiik/payload-service/internal/queue"
 )
@@ -52,29 +53,34 @@ func (h *Handler) Handle(ctx context.Context, d Delivery) {
 		slog.Int("attempt", attempt),
 	)
 
+	started := h.now()
+
 	// A bug in one message must not take the worker down with it, and must not
 	// leave the message unacknowledged either.
-	defer h.recoverPanic(ctx, d, log)
+	defer h.recoverPanic(ctx, d, log, started)
 
-	started := h.now()
 	err := h.process(ctx, d, log)
+	elapsed := h.now().Sub(started)
 
 	switch {
 	case err == nil:
+		h.metrics.JobAttempt(ctx, msg.Type.String(), observability.OutcomeSucceeded, elapsed, attempt > 1)
+		h.metrics.JobCompleted(ctx, msg.Type.String(), domain.StatusSucceeded.String())
 		log.InfoContext(ctx, "job processed",
-			slog.Int64("duration_ms", h.now().Sub(started).Milliseconds()))
+			slog.Int64("duration_ms", elapsed.Milliseconds()))
 		h.ack(ctx, d, log)
 
 	case errors.Is(err, errSettled):
 		// Nothing to do and nothing to blame: the job is finished or belongs
-		// to another worker now. Acknowledging removes the redundant copy.
+		// to another worker now. Acknowledging removes the redundant copy, and
+		// counting it as an attempt would inflate every rate on the dashboard.
 		log.InfoContext(ctx, "delivery settled without processing", slog.Any("reason", err))
 		h.ack(ctx, d, log)
 
 	default:
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		h.fail(ctx, d, log, err)
+		h.fail(ctx, d, log, err, elapsed)
 	}
 }
 
@@ -109,6 +115,12 @@ func (h *Handler) process(ctx context.Context, d Delivery, log *slog.Logger) err
 		}
 		return fmt.Errorf("worker: claim job %s: %w: %w", job.ID, claimErr, domain.ErrRetryable)
 	}
+
+	// The queued → processing leg of SYSTEM_DESIGN.md 9.3, measured from the
+	// moment the message was published. On a redelivery it therefore includes
+	// the backoff the job waited out, which is exactly what a queue that is
+	// falling behind looks like from the outside.
+	h.metrics.JobQueueWait(ctx, msg.Type.String(), h.now().Sub(msg.EnqueuedAt))
 
 	// From here on the job is ours, and the broker has to be told we are still
 	// working: with a backoff table configured the effective ack window is the
@@ -181,8 +193,11 @@ func (h *Handler) buildRequest(ctx context.Context, job domain.Job) (processor.P
 
 // fail picks the answer to a failed delivery: the three branches of
 // SYSTEM_DESIGN.md 4.2, plus the one for a worker that is shutting down.
-func (h *Handler) fail(ctx context.Context, d Delivery, log *slog.Logger, cause error) {
-	jobID := d.Message().JobID
+func (h *Handler) fail(ctx context.Context, d Delivery, log *slog.Logger, cause error, elapsed time.Duration) {
+	msg := d.Message()
+	jobID := msg.JobID
+	payloadType := msg.Type.String()
+	redelivered := d.Attempt() > 1
 	reason := truncate(cause.Error(), maxReasonLen)
 
 	// A cancelled context cannot carry a database write, and the reason a job
@@ -197,13 +212,17 @@ func (h *Handler) fail(ctx context.Context, d Delivery, log *slog.Logger, cause 
 	case ctx.Err() != nil:
 		// Not the job's failure but ours: hand it straight back rather than
 		// making it wait out a backoff meant for a broken processor
-		// (docs/adr/0015).
+		// (docs/adr/0015). It is not counted as an attempt either — the job was
+		// never judged, and a rolling update would otherwise show up on the
+		// dashboard as a wave of failures.
 		log.WarnContext(book, "job interrupted by shutdown, returning it to the queue",
 			slog.Any("error", cause))
 		h.requeue(book, jobID, reason, log)
 		h.nak(book, d, log, 0)
 
 	case errors.Is(cause, domain.ErrNonRetryable):
+		h.metrics.JobAttempt(ctx, payloadType, observability.OutcomeNonRetryable, elapsed, redelivered)
+		h.metrics.JobCompleted(ctx, payloadType, domain.StatusFailed.String())
 		log.ErrorContext(ctx, "job failed permanently", slog.Any("error", cause))
 		if err := h.repo.MarkFailed(ctx, jobID, reason); err != nil {
 			h.logMarkFailure(ctx, log, domain.StatusFailed, err)
@@ -211,10 +230,13 @@ func (h *Handler) fail(ctx context.Context, d Delivery, log *slog.Logger, cause 
 		h.term(ctx, d, log, reason)
 
 	case d.IsLastAttempt():
+		h.metrics.JobAttempt(ctx, payloadType, observability.OutcomeDeadLetter, elapsed, redelivered)
+		h.metrics.JobCompleted(ctx, payloadType, domain.StatusDeadLetter.String())
 		log.ErrorContext(ctx, "job exhausted its attempts", slog.Any("error", cause))
 		h.deadLetter(ctx, d, log, reason)
 
 	default:
+		h.metrics.JobAttempt(ctx, payloadType, observability.OutcomeRetryable, elapsed, redelivered)
 		log.WarnContext(ctx, "job failed, scheduling a retry",
 			slog.Any("error", cause),
 			slog.Duration("retry_in", d.Backoff()))
@@ -233,6 +255,8 @@ func (h *Handler) deadLetter(ctx context.Context, d Delivery, log *slog.Logger, 
 	if err := h.repo.MarkDeadLetter(ctx, msg.JobID, reason); err != nil {
 		h.logMarkFailure(ctx, log, domain.StatusDeadLetter, err)
 	}
+
+	h.metrics.DeadLettered(ctx)
 
 	if err := h.dlq.PublishDLQ(ctx, queue.DLQMessage{
 		Job:      msg,
@@ -261,7 +285,7 @@ func (h *Handler) requeue(ctx context.Context, jobID uuid.UUID, reason string, l
 // recoverPanic turns a panicking handler into an ordinary retryable failure:
 // the worker survives, and the message is retried and eventually dead-lettered
 // like any other failing job.
-func (h *Handler) recoverPanic(ctx context.Context, d Delivery, log *slog.Logger) {
+func (h *Handler) recoverPanic(ctx context.Context, d Delivery, log *slog.Logger, started time.Time) {
 	rec := recover()
 	if rec == nil {
 		return
@@ -271,7 +295,9 @@ func (h *Handler) recoverPanic(ctx context.Context, d Delivery, log *slog.Logger
 		slog.Any("panic", rec),
 		slog.String("stack", string(debug.Stack())))
 
-	h.fail(ctx, d, log, fmt.Errorf("worker: panic while processing: %v: %w", rec, domain.ErrRetryable))
+	h.fail(ctx, d, log,
+		fmt.Errorf("worker: panic while processing: %v: %w", rec, domain.ErrRetryable),
+		h.now().Sub(started))
 }
 
 func (h *Handler) ack(ctx context.Context, d Delivery, log *slog.Logger) {

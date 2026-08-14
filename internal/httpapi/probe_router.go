@@ -13,10 +13,13 @@ import (
 
 // ProbeDeps is everything the worker's operational listener needs.
 type ProbeDeps struct {
-	Config  config.Config
-	Logger  *slog.Logger
-	Metrics *observability.Metrics
-	Health  *handler.Health
+	Config config.Config
+	Logger *slog.Logger
+	// Telemetry backs GET /metrics. The worker records no HTTP signals of its
+	// own — it serves no business API — so it needs the registry, not the
+	// instruments.
+	Telemetry *observability.Telemetry
+	Health    *handler.Health
 }
 
 // NewProbeRouter builds the operational-only listener of the worker: the
@@ -38,7 +41,7 @@ func NewProbeRouter(deps ProbeDeps) *gin.Engine {
 
 	engine.GET(PathHealthz, deps.Health.Healthz)
 	engine.GET(PathReadyz, deps.Health.Readyz)
-	engine.GET(PathMetrics, gin.WrapH(deps.Metrics.Handler()))
+	engine.GET(PathMetrics, gin.WrapH(deps.Telemetry.Handler()))
 
 	return engine
 }

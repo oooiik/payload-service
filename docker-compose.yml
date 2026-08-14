@@ -62,6 +62,10 @@ services:
     environment:
       SERVICE_NAME: payload-api
       OTEL_SERVICE_NAME: payload-api
+      # Пусто, пока стек наблюдаемости не поднят: `make up-obs` подставляет
+      # адрес коллектора, а без него экспортёр только сорил бы в лог ошибками
+      # доставки. Трейсы всё равно пишутся — trace_id есть в логах и ответах.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     command: ["air", "-c", ".air.api.toml"]
     depends_on: *app-depends
     ports:
@@ -76,6 +80,7 @@ services:
     environment:
       SERVICE_NAME: payload-worker
       OTEL_SERVICE_NAME: payload-worker
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     command: ["air", "-c", ".air.worker.toml"]
     depends_on: *worker-depends
     # SHUTDOWN_DELAY + WORKER_DRAIN_TIMEOUT + SHUTDOWN_TIMEOUT must fit inside
@@ -190,6 +195,126 @@ services:
       - "-database=${POSTGRES_DSN}"
       - "up"
 
+  # --- Наблюдаемость (профиль observability: `make up-obs`) ---
+  #
+  # Шесть контейнеров заметно нагружают машину, поэтому в обычный `make up`
+  # они не входят — обоснование в docs/adr/0017.
+
+  # Единственная точка приёма трейсов от api и worker. Метрики через него не
+  # идут: Prometheus забирает их прямо с /metrics сервисов (docs/adr/0016).
+  otel-collector:
+    profiles: [observability]
+    image: otel/opentelemetry-collector-contrib:${OTEL_COLLECTOR_VERSION:-0.144.0}
+    command: ["--config=/etc/otelcol/config.yaml"]
+    depends_on:
+      jaeger:
+        condition: service_started
+    ports:
+      - "${HOST_OTEL_COLLECTOR_GRPC_PORT:-4317}:4317"
+      - "${HOST_OTEL_COLLECTOR_HTTP_PORT:-4318}:4318"
+    volumes:
+      - ./deploy/observability/otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+
+  # Jaeger v2 принимает OTLP сам — отдельного jaeger-экспортёра в коллекторе
+  # больше нет. Хранилище in-memory: стенд, а не архив.
+  jaeger:
+    profiles: [observability]
+    image: jaegertracing/jaeger:${JAEGER_VERSION:-2.14.0}
+    ports:
+      - "${HOST_JAEGER_PORT:-16686}:16686"
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:${PROMETHEUS_VERSION:-v3.9.0}
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=24h"
+      - "--web.enable-lifecycle"
+    ports:
+      - "${HOST_PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+
+  # Свежий named volume принадлежит root, а Loki работает под uid 10001 и
+  # падает на "mkdir /loki/chunks: permission denied". Одноразовый шаг с
+  # правами — та же роль, что у createbuckets для MinIO.
+  loki-init:
+    profiles: [observability]
+    image: busybox:${BUSYBOX_VERSION:-1.37}
+    user: root
+    command:
+      - "sh"
+      - "-c"
+      - "mkdir -p /loki/chunks /loki/rules /loki/compactor /loki/wal && chown -R 10001:10001 /loki"
+    volumes:
+      - lokidata:/loki
+
+  loki:
+    profiles: [observability]
+    image: grafana/loki:${LOKI_VERSION:-3.6.0}
+    command: ["-config.file=/etc/loki/config.yaml"]
+    depends_on:
+      loki-init:
+        condition: service_completed_successfully
+    ports:
+      - "${HOST_LOKI_PORT:-3100}:3100"
+    volumes:
+      - ./deploy/observability/loki-config.yaml:/etc/loki/config.yaml:ro
+      - lokidata:/loki
+
+  # Grafana Alloy вместо Promtail: тот достиг end-of-life 2 марта 2026.
+  # docker.sock смонтирован read-only — иначе discovery.docker не увидит ни
+  # контейнеров, ни их логов. Это устройство dev-стенда; в k8s ту же роль
+  # играет DaemonSet, читающий файловые логи ноды.
+  alloy:
+    profiles: [observability]
+    image: grafana/alloy:${ALLOY_VERSION:-v1.13.1}
+    environment:
+      # Конфиг оставляет только контейнеры этого проекта — сокет показывает
+      # ему все, что есть на машине.
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-payload-service}
+    command:
+      - "run"
+      - "--server.http.listen-addr=0.0.0.0:12345"
+      - "--storage.path=/var/lib/alloy/data"
+      - "/etc/alloy/config.alloy"
+    depends_on:
+      loki:
+        condition: service_started
+    ports:
+      - "${HOST_ALLOY_PORT:-12345}:12345"
+    volumes:
+      - ./deploy/observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloydata:/var/lib/alloy/data
+
+  grafana:
+    profiles: [observability]
+    image: grafana/grafana:${GRAFANA_VERSION:-12.4.0}
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      # Стенд для проверки, а не публичная установка: логин лишним шагом
+      # стоит между проверяющим и дашбордом.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: light
+    depends_on:
+      prometheus:
+        condition: service_started
+      loki:
+        condition: service_started
+      jaeger:
+        condition: service_started
+    ports:
+      - "${HOST_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+
   # Прогон unit-тестов в самодостаточном образе (без хостовых монтирований).
   test:
     build:
@@ -258,3 +383,7 @@ volumes:
   pgdata:
   miniodata:
   natsdata:
+  promdata:
+  lokidata:
+  alloydata:
+  grafanadata:

@@ -105,3 +105,13 @@ func Unmarshal(data []byte, v any) error {
 	}
 	return nil
 }
+
+// Depth is how much work is waiting, as the broker sees it. It backs the
+// queue_pending_messages gauge of SYSTEM_DESIGN.md 9.3, which is the one
+// signal no request or delivery can produce: an idle worker with a growing
+// backlog looks exactly like an idle worker with none.
+type Depth struct {
+	Stream   string
+	Consumer string
+	Pending  int64
+}

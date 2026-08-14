@@ -37,7 +37,7 @@ func newTestClient(t *testing.T, baseURL string, tweak func(*config.ProcessorCon
 		tweak(&cfg)
 	}
 
-	client, err := New(cfg, slog.New(slog.DiscardHandler))
+	client, err := New(cfg, slog.New(slog.DiscardHandler), nil)
 	require.NoError(t, err)
 	return client
 }
@@ -316,6 +316,6 @@ func TestProcessPropagatesTheTraceContext(t *testing.T) {
 func TestNewRejectsAnUnusableBaseURL(t *testing.T) {
 	t.Parallel()
 
-	_, err := New(config.ProcessorConfig{BaseURL: "://nope"}, slog.New(slog.DiscardHandler))
+	_, err := New(config.ProcessorConfig{BaseURL: "://nope"}, slog.New(slog.DiscardHandler), nil)
 	require.Error(t, err)
 }

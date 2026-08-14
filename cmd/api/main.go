@@ -47,11 +47,19 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	shutdownTracing, err := observability.InitTracing(ctx, cfg.App, cfg.OTel)
+	// Telemetry comes first: an instrument or a tracer taken from the global
+	// providers before they are installed stays a no-op for the life of the
+	// process, so everything below depends on this having run.
+	telemetry, err := observability.Init(ctx, cfg.App, cfg.OTel, logger)
 	if err != nil {
 		return err
 	}
-	defer shutdownProvider(logger, shutdownTracing, cfg.HTTP.ShutdownTimeout)
+	defer shutdownProvider(logger, telemetry.Shutdown, cfg.HTTP.ShutdownTimeout)
+
+	metrics, err := observability.NewMetrics()
+	if err != nil {
+		return err
+	}
 
 	db, err := postgres.Open(ctx, cfg.Postgres)
 	if err != nil {
@@ -63,7 +71,11 @@ func run() error {
 		}
 	}()
 
-	store, err := objectstore.New(ctx, cfg.S3)
+	if watchErr := metrics.WatchDBConnections(func() int64 { return postgres.ConnectionsInUse(db) }); watchErr != nil {
+		return watchErr
+	}
+
+	store, err := objectstore.New(ctx, cfg.S3, metrics)
 	if err != nil {
 		return err
 	}
@@ -90,6 +102,7 @@ func run() error {
 		cfg.Limits,
 		cfg.NATS.MaxDeliver,
 		logger,
+		metrics,
 	)
 
 	health := handler.NewHealth(cfg.HTTP.ReadyzTimeout,
@@ -99,11 +112,12 @@ func run() error {
 	)
 
 	router, err := httpapi.NewRouter(httpapi.Deps{
-		Config:  cfg,
-		Logger:  logger,
-		Metrics: observability.NewMetrics(),
-		Jobs:    handler.NewJobs(jobService, httpapi.BasePath, cfg.HTTP, cfg.Limits, logger),
-		Health:  health,
+		Config:    cfg,
+		Logger:    logger,
+		Metrics:   metrics,
+		Telemetry: telemetry,
+		Jobs:      handler.NewJobs(jobService, httpapi.BasePath, cfg.HTTP, cfg.Limits, logger),
+		Health:    health,
 	})
 	if err != nil {
 		return err

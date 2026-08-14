@@ -271,7 +271,7 @@ func newHarness(job domain.Job, proc *processortest.Mock) *harness {
 		store: store,
 		proc:  proc,
 		dlq:   dlq,
-		h:     worker.NewHandler(repo, store, proc, dlq, discardLogger()),
+		h:     worker.NewHandler(repo, store, proc, dlq, discardLogger(), nil),
 	}
 }
 

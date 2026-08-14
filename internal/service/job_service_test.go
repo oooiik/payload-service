@@ -251,7 +251,7 @@ func newService(t *testing.T) (*service.JobService, *fakeRepo, *fakeStore, *fake
 
 	repo, store, publisher := newFakeRepo(), newFakeStore(), &fakePublisher{}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := service.New(repo, store, publisher, testLimits(), 5, logger)
+	svc := service.New(repo, store, publisher, testLimits(), 5, logger, nil)
 	return svc, repo, store, publisher
 }
 

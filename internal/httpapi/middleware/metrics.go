@@ -16,6 +16,7 @@ func Metrics(m *observability.Metrics) gin.HandlerFunc {
 		c.Next()
 
 		m.ObserveHTTP(
+			c.Request.Context(),
 			c.Request.Method,
 			routeOf(c),
 			c.Writer.Status(),

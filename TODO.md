@@ -294,18 +294,84 @@
 
 ## Фаза 7. Наблюдаемость
 
-- [ ] `internal/observability/otel.go` — инициализация TracerProvider и MeterProvider, OTLP gRPC экспортёр, resource-атрибуты (`service.name`, `service.version`, `deployment.environment`), graceful shutdown провайдеров
-- [ ] Подключить инструментацию: `otelgin`, GORM otel-плагин, `otelhttp` для процессора и MinIO
-- [ ] `internal/observability/metrics.go` — регистрация **всех** метрик из раздела 9.3 (HTTP RED, бизнес, инфраструктурные)
-- [ ] Экспорт `queue_pending_messages` — периодический опрос `ConsumerInfo().NumPending` (раз в 15s)
-- [ ] Инъекция `trace_id` / `span_id` в каждую лог-запись через slog handler
-- [ ] `deploy/observability/otel-collector-config.yaml` — receivers: otlp; exporters: otlp/jaeger, prometheus; processors: batch, memory_limiter
-- [ ] `prometheus.yml` — scrape api, worker, otel-collector
-- [ ] `loki-config.yaml`, `promtail-config.yaml` — сбор логов контейнеров, парсинг JSON, лейбл `trace_id`
-- [ ] Grafana provisioning: datasources (Prometheus, Loki, Jaeger) + `derivedFields` в Loki для перехода в Jaeger по `trace_id`
-- [ ] 4 дашборда в JSON (раздел 9.5): API Overview, Processing Pipeline, External Processor, Runtime & Infra
+- [x] `internal/observability/otel.go` — инициализация TracerProvider и MeterProvider, OTLP gRPC экспортёр, resource-атрибуты (`service.name`, `service.version`, `deployment.environment`), graceful shutdown провайдеров
+      (тип `Telemetry` владеет обоими провайдерами и registry; метрики уходят
+      не по OTLP, а скрейпом с `/metrics` — `docs/adr/0016-*`)
+- [x] Подключить инструментацию: `otelgin`, GORM otel-плагин, `otelhttp` для процессора и MinIO
+      (GORM — `uptrace/opentelemetry-go-extra/otelgorm`; плюс собственные спаны
+      `validate.payload`, `objectstore.*`, `queue.publish`)
+- [x] `internal/observability/metrics.go` — регистрация **всех** метрик из раздела 9.3 (HTTP RED, бизнес, инфраструктурные)
+      (на OTel Meter API; имена и лейблы сверяются с 9.3 тестом
+      `TestExposedMetricNamesMatchTheDesign` на реальном скрейпе)
+- [x] Экспорт `queue_pending_messages` — периодический опрос `ConsumerInfo().NumPending` (раз в 15s)
+      (`worker.DepthWatcher`, интервал — `QUEUE_DEPTH_INTERVAL`)
+- [x] Инъекция `trace_id` / `span_id` в каждую лог-запись через slog handler
+      (сделано ещё в фазе 0; здесь проверено сквозь весь путь)
+- [x] `deploy/observability/otel-collector-config.yaml` — receivers: otlp; exporters: otlp/jaeger, prometheus; processors: batch, memory_limiter
+- [x] `prometheus.yml` — scrape api, worker, otel-collector
+- [x] `loki-config.yaml` — конфигурация Loki (single binary, filesystem storage для dev)
+- [x] `deploy/observability/alloy/config.alloy` — **Grafana Alloy** как сборщик логов
+  > ⚠️ **Не использовать Promtail** — он достиг end-of-life 2 марта 2026,
+  > обновления и патчи безопасности для него больше не выходят.
+  > Grafana Alloy (`grafana/alloy:latest`) — официальная замена.
+    - [x] `discovery.docker` + `discovery.relabel` — обнаружение контейнеров, лейблы `service`, `container`
+          (плюс `keep` по имени compose-проекта: сокет показывает все контейнеры машины)
+    - [x] `loki.source.docker` — чтение логов контейнеров
+    - [x] `loki.process` со `stage.json` — распарсить JSON-лог, вынести `trace_id`, `level`, `service` в лейблы
+          (`service` берётся из самого лога — `payload-api`, а не имя compose-сервиса `api`:
+          так он совпадает с `service.name` в Jaeger и лейблом `service` в Prometheus)
+    - [x] `loki.write` → Loki endpoint
+    - [x] **Не** выносить `job_id` в лейблы Loki (высокая кардинальность убивает индекс)
+    - [x] Alloy UI на `:12345` — удобно для отладки конвейера
+- [x] Grafana provisioning: datasources (Prometheus, Loki, Jaeger) + `derivedFields` в Loki для перехода в Jaeger по `trace_id`
+      (плюс обратный переход `tracesToLogsV2` из Jaeger в Loki)
+- [x] 4 дашборда в JSON (раздел 9.5): API Overview, Processing Pipeline, External Processor, Runtime & Infra
 
 **Готово когда:** один запрос виден как **сквозной трейс** в Jaeger (api → NATS → worker → wiremock), и по его `trace_id` находятся логи в Loki.
+
+> ✅ **ФАЗА ЗАВЕРШЕНА** (14.08.2026). `make lint` → 0 issues, `make test -race`
+> зелёный. Критерий фазы проверен на живом стенде: запрос
+> `POST /api/v1/jobs` с `trace_id=3244d631…` дал в Jaeger **один трейс из 12
+> спанов** — `POST /api/v1/jobs` → `gorm.Create` → `queue.publish` →
+> `job.process` (worker) → четыре `gorm.*` → `HTTP POST` в WireMock; по тому же
+> `trace_id` в Loki находятся обе стороны: `job accepted` от `payload-api` и
+> `job processed` от `payload-worker`.
+>
+> Все 16 метрик раздела 9.3 подтверждены данными на стенде, включая
+> `queue_redelivered_total=2` и `dlq_messages_total=1` (воркер с
+> `MOCK_FAILURE_RATE=1.0` и укороченным backoff). Все 24 панели четырёх
+> дашбордов возвращают серии — проверено прогоном каждого PromQL через
+> Prometheus API.
+>
+> Повторно проверено **на чистой машине** (`down -v` → `make up-obs`): задача
+> при штатном `MOCK_FAILURE_RATE=0.10` дважды получила 503 и прошла с третьей
+> попытки — в Jaeger это **один трейс из 30 спанов** с тремя `job.process`
+> (трейс переживает повторные доставки, потому что едет в заголовках
+> сообщения), а в Loki по тому же `trace_id` лежат и `INFO job processed`, и
+> оба `WARN job failed, scheduling a retry`.
+>
+> Решения фазы: **метрики идут скрейпом с `/metrics`, а не по OTLP через
+> коллектор** (`docs/adr/0016-metrics-pipeline-and-instrumentation.md`), и
+> **стек наблюдаемости живёт в compose-профиле `observability`**, поднимается
+> `make up-obs` (`docs/adr/0017-observability-stack-in-compose.md`).
+> Расхождение имён, которым грозит prometheus-экспортёр OTel, снято опциями
+> `WithTranslationStrategy(UnderscoreEscapingWithoutSuffixes)`,
+> `WithoutScopeInfo()`, `WithoutTargetInfo()` — имена в коде совпадают с 9.3
+> буквально.
+>
+> Найдено и исправлено по ходу живой проверки (в конфигах, не в коде):
+> Loki падал на правах свежего volume (добавлен одноразовый `loki-init`);
+> Alloy собирал логи посторонних docker-проектов; коллектор не выставлял свою
+> телеметрию на `:8888` без явного `service.telemetry.metrics.readers`;
+> в дашборде Runtime & Infra `go_gc_duration_seconds` запрашивался как
+> гистограмма, хотя это summary; `${__value.raw}` в provisioning Grafana
+> раскрывался как переменная окружения и обнулял ссылку «лог → трейс».
+>
+> Новые переменные сверх раздела 13: `QUEUE_DEPTH_INTERVAL=15s`, версии
+> образов стека и `HOST_*` порты Grafana / Jaeger / Prometheus / Loki / Alloy /
+> коллектора. `OTEL_EXPORTER_OTLP_ENDPOINT` в `.env` теперь **пустой**:
+> без коллектора экспортёр только сорил бы ошибками, а `make up-obs`
+> подставляет адрес сам.
 
 ---
 
@@ -315,12 +381,14 @@
 - [ ] `.dockerignore`
 - [ ] `deploy/compose/docker-compose.yml` — весь стек: api (2 реплики + nginx), worker (2 реплики), postgres, minio + createbuckets, nats (JetStream), wiremock, otel-collector, jaeger, prometheus, loki, promtail, grafana
       (postgres, minio + createbuckets и nats добавлены в фазе 4, wiremock —
-      в фазе 5; остаются реплики за nginx и стек наблюдаемости)
+      в фазе 5, стек наблюдаемости — в фазе 7 под профилем `observability`,
+      Alloy вместо promtail; остаются реплики за nginx)
 - [x] `healthcheck` для всех зависимостей + `depends_on: condition: service_healthy`
       (для postgres / minio / nats — сделано в фазе 4)
 - [x] Отдельный сервис `migrate` — прогон миграций до старта api/worker
       (`migrate-up`, сделано в фазе 4)
-- [ ] `make up` / `make down` / `make logs`
+- [x] `make up` / `make down` / `make logs`
+      (+ `make up-obs` под стек наблюдаемости, фаза 7)
 - [ ] `make smoke` — скрипт: загрузить sample-файл, дождаться `succeeded`, проверить `/metrics`
 
 **Готово когда:** `make up && make smoke` проходит на чистой машине с нуля.

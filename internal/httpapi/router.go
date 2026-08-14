@@ -31,11 +31,14 @@ const (
 
 // Deps is everything the router needs. Building it is the binary's job.
 type Deps struct {
-	Config  config.Config
-	Logger  *slog.Logger
-	Metrics *observability.Metrics
-	Jobs    *handler.Jobs
-	Health  *handler.Health
+	Config config.Config
+	Logger *slog.Logger
+	// Metrics is what the middleware records into; Telemetry owns the registry
+	// those records are scraped from.
+	Metrics   *observability.Metrics
+	Telemetry *observability.Telemetry
+	Jobs      *handler.Jobs
+	Health    *handler.Health
 }
 
 // NewRouter builds the engine with the middleware chain of the phase 4 plan,
@@ -87,7 +90,7 @@ func NewRouter(deps Deps) (*gin.Engine, error) {
 
 	engine.GET(PathHealthz, deps.Health.Healthz)
 	engine.GET(PathReadyz, deps.Health.Readyz)
-	engine.GET(PathMetrics, gin.WrapH(deps.Metrics.Handler()))
+	engine.GET(PathMetrics, gin.WrapH(deps.Telemetry.Handler()))
 
 	api := engine.Group(BasePath,
 		middleware.MaxBody(cfg.Limits.MaxUploadBytes),

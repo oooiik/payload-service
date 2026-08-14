@@ -14,7 +14,6 @@ import (
 
 	"github.com/oooiik/payload-service/internal/httpapi"
 	"github.com/oooiik/payload-service/internal/httpapi/handler"
-	"github.com/oooiik/payload-service/internal/observability"
 )
 
 // newProbeRouter builds the worker's operational listener over the given
@@ -25,11 +24,13 @@ func newProbeRouter(t *testing.T, probes ...handler.Probe) (http.Handler, *handl
 	cfg := testConfig()
 	health := handler.NewHealth(cfg.HTTP.ReadyzTimeout, probes...)
 
+	telemetry, _ := testTelemetry(t)
+
 	return httpapi.NewProbeRouter(httpapi.ProbeDeps{
-		Config:  cfg,
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Metrics: observability.NewMetrics(),
-		Health:  health,
+		Config:    cfg,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Telemetry: telemetry,
+		Health:    health,
 	}), health
 }
 

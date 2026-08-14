@@ -172,7 +172,7 @@ func TestWorkerDeadLettersAnExhaustedMessage(t *testing.T) {
 
 	// The dead letter travels through the real publisher, so this asserts the
 	// DLQ payload as the broker stored it.
-	handler := worker.NewHandler(h.repo, h.store, h.proc, publisher, discardLogger())
+	handler := worker.NewHandler(h.repo, h.store, h.proc, publisher, discardLogger(), nil)
 	startWorker(t, conn, handler)
 
 	require.NoError(t, publisher.Publish(t.Context(), deliveryFor(job, 1, true).Message()))

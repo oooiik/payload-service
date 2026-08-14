@@ -11,10 +11,20 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/oooiik/payload-service/internal/config"
 	"github.com/oooiik/payload-service/internal/domain"
+	"github.com/oooiik/payload-service/internal/observability"
 )
+
+// tracerName identifies the instrumentation scope of the spans this package
+// opens.
+const tracerName = "github.com/oooiik/payload-service/internal/objectstore"
 
 // Client is the MinIO-backed implementation of Store.
 type Client struct {
@@ -24,6 +34,9 @@ type Client struct {
 	bucket     string
 	presignTTL time.Duration
 	partSize   uint64
+
+	metrics *observability.Metrics
+	tracer  trace.Tracer
 }
 
 // Client implements the Store contract.
@@ -34,9 +47,12 @@ var _ Store = (*Client)(nil)
 // signature covers the host, so a URL meant for the outside world has to be
 // signed against the name the outside world uses.
 //
+// Telemetry is optional: a nil metrics value records nothing, which is what a
+// test that only cares about storage behaviour passes.
+//
 // No request is made here — connectivity is reported by Ping and by
 // EnsureBucket at startup.
-func New(_ context.Context, cfg config.S3Config) (*Client, error) {
+func New(_ context.Context, cfg config.S3Config, metrics *observability.Metrics) (*Client, error) {
 	if cfg.PartSize <= 0 {
 		return nil, fmt.Errorf("objectstore: part size %d must be greater than zero", cfg.PartSize)
 	}
@@ -60,10 +76,17 @@ func New(_ context.Context, cfg config.S3Config) (*Client, error) {
 		bucket:     cfg.Bucket,
 		presignTTL: cfg.PresignTTL,
 		partSize:   uint64(cfg.PartSize),
+		metrics:    metrics,
+		tracer:     otel.Tracer(tracerName),
 	}, nil
 }
 
 func newMinioClient(cfg config.S3Config, endpoint string) (*minio.Client, error) {
+	transport, err := minio.DefaultTransport(cfg.UseSSL)
+	if err != nil {
+		return nil, fmt.Errorf("objectstore: build transport for %s: %w", endpoint, err)
+	}
+
 	client, err := minio.New(endpoint, &minio.Options{
 		Creds: credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
 		// Without an explicit region the client resolves the bucket's own
@@ -72,11 +95,40 @@ func newMinioClient(cfg config.S3Config, endpoint string) (*minio.Client, error)
 		// answer from inside the cluster.
 		Region: cfg.Region,
 		Secure: cfg.UseSSL,
+		// The storage's own transport, wrapped so each S3 request becomes a
+		// client span under the operation that made it (SYSTEM_DESIGN.md 9.2).
+		// Wrapping minio's transport rather than replacing it keeps its
+		// connection pool and timeouts as the client sized them.
+		Transport: otelhttp.NewTransport(transport),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("objectstore: connect to %s: %w", endpoint, err)
 	}
 	return client, nil
+}
+
+// observe wraps one storage operation in a span and records its latency.
+// Presign makes no request at all, so without this the only sign of it in a
+// trace would be its absence.
+func (c *Client) observe(ctx context.Context, op, key string, fn func(context.Context) error) error {
+	ctx, span := c.tracer.Start(ctx, "objectstore."+op,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			attribute.String("objectstore.operation", op),
+			attribute.String("objectstore.bucket", c.bucket),
+			attribute.String("objectstore.key", key),
+		))
+	defer span.End()
+
+	started := time.Now()
+	err := fn(ctx)
+	c.metrics.ObjectStoreOp(ctx, op, time.Since(started))
+
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	}
+	return err
 }
 
 // EnsureBucket creates the bucket unless it is already there. Two replicas
@@ -109,14 +161,22 @@ func (c *Client) EnsureBucket(ctx context.Context) error {
 func (c *Client) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) (PutResult, error) {
 	hash := sha256.New()
 
-	info, err := c.api.PutObject(ctx, c.bucket, key, io.TeeReader(r, hash), size, minio.PutObjectOptions{
-		ContentType:           contentType,
-		PartSize:              c.partSize,
-		NumThreads:            1,
-		ConcurrentStreamParts: false,
+	var info minio.UploadInfo
+	err := c.observe(ctx, "put", key, func(ctx context.Context) error {
+		var putErr error
+		info, putErr = c.api.PutObject(ctx, c.bucket, key, io.TeeReader(r, hash), size, minio.PutObjectOptions{
+			ContentType:           contentType,
+			PartSize:              c.partSize,
+			NumThreads:            1,
+			ConcurrentStreamParts: false,
+		})
+		if putErr != nil {
+			return translateError("put", key, putErr)
+		}
+		return nil
 	})
 	if err != nil {
-		return PutResult{}, translateError("put", key, err)
+		return PutResult{}, err
 	}
 
 	return PutResult{
@@ -131,18 +191,34 @@ func (c *Client) Put(ctx context.Context, key string, r io.Reader, size int64, c
 // Presign returns a download URL valid for the configured TTL. Log it only
 // through RedactPresigned — the raw URL grants access to the object.
 func (c *Client) Presign(ctx context.Context, key string) (string, error) {
-	u, err := c.presign.PresignedGetObject(ctx, c.bucket, key, c.presignTTL, nil)
+	var signed string
+	err := c.observe(ctx, "presign", key, func(ctx context.Context) error {
+		u, presignErr := c.presign.PresignedGetObject(ctx, c.bucket, key, c.presignTTL, nil)
+		if presignErr != nil {
+			return translateError("presign", key, presignErr)
+		}
+		signed = u.String()
+		return nil
+	})
 	if err != nil {
-		return "", translateError("presign", key, err)
+		return "", err
 	}
-	return u.String(), nil
+	return signed, nil
 }
 
 // Stat reports the object's metadata.
 func (c *Client) Stat(ctx context.Context, key string) (ObjectInfo, error) {
-	info, err := c.api.StatObject(ctx, c.bucket, key, minio.StatObjectOptions{})
+	var info minio.ObjectInfo
+	err := c.observe(ctx, "stat", key, func(ctx context.Context) error {
+		var statErr error
+		info, statErr = c.api.StatObject(ctx, c.bucket, key, minio.StatObjectOptions{})
+		if statErr != nil {
+			return translateError("stat", key, statErr)
+		}
+		return nil
+	})
 	if err != nil {
-		return ObjectInfo{}, translateError("stat", key, err)
+		return ObjectInfo{}, err
 	}
 
 	return ObjectInfo{
@@ -158,13 +234,15 @@ func (c *Client) Stat(ctx context.Context, key string) (ObjectInfo, error) {
 // flow — upload succeeded, insert failed — so a missing object counts as
 // success and repeating the call is safe.
 func (c *Client) Delete(ctx context.Context, key string) error {
-	if err := c.api.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{}); err != nil {
-		if translated := translateError("delete", key, err); errors.Is(translated, domain.ErrNotFound) {
-			return nil
+	return c.observe(ctx, "delete", key, func(ctx context.Context) error {
+		if err := c.api.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+			if translated := translateError("delete", key, err); errors.Is(translated, domain.ErrNotFound) {
+				return nil
+			}
+			return fmt.Errorf("objectstore: delete %s: %w", key, err)
 		}
-		return fmt.Errorf("objectstore: delete %s: %w", key, err)
-	}
-	return nil
+		return nil
+	})
 }
 
 // Ping reports whether the storage answers and the bucket is reachable,
